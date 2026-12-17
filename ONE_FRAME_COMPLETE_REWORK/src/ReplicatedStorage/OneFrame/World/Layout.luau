@@ -65,13 +65,24 @@ end
 
 local function natural(x,z)
 	local r=math.sqrt(x*x+z*z)
-	local rolling=math.noise(x/57,z/57,L.Seed*.001)*3.2+math.noise(x/19,z/19,7.3)*.8
-	local m=smooth(185,300,r)
-	local ridge=(math.noise(x/70,z/70,3.1)+.55)*1.0
-	local mountain=m*(70+90*math.clamp(ridge,0,1.6))
-	-- tall mountain wall behind the temple (north) and a lower one to the south for silhouettes
-	local wall=smooth(-1,1,(z-190)/70)*smooth(60,160,math.abs(x)*.5+30)*0
-	return L.BaseY+rolling+mountain+wall
+	-- domain warp bends ridgelines so hills never read as a uniform ring
+	local wx=math.noise(x/92+11.3,z/92,L.Seed*.001)*20
+	local wz=math.noise(x/92,z/92+5.7,L.Seed*.001)*20
+	local X,Z=x+wx,z+wz
+	-- multi-octave rolling countryside
+	local rolling=math.noise(X/64,Z/64,L.Seed*.001)*4.6
+		+math.noise(X/27,Z/27,7.3)*1.7
+		+math.noise(X/13,Z/13,3.1)*.55
+	-- mountain ring framing the play space, varied by a ridged mask
+	local ring=smooth(170,300,r)
+	local ridge=math.noise(X/78,Z/78,3.1)+.55
+	local mountain=ring*(62+95*math.clamp(ridge,0,1.7))
+	-- a dominant north-east range behind the temple for a strong silhouette
+	local ne=smooth(0,1,(x+z)/360)*smooth(120,260,r)
+	local rangeNE=ne*42*(0.6+0.4*math.noise(X/50,Z/50,9.2))
+	-- a soft dry valley to the south-west breaks the bowl symmetry
+	local valley=math.exp(-((x+150)^2+(z+40)^2)/9000)*-6
+	return L.BaseY+rolling+mountain+rangeNE+valley
 end
 function L.height(x,z)
 	local h=natural(x,z)
@@ -230,6 +241,58 @@ function L.generate()
 	W.anomalies[#W.anomalies+1]={x=ac.x,z=ac.z,y=34,r=14,n=9,kind="Arena"}
 	W.anomalies[#W.anomalies+1]={x=0,z=226,y=50,r=18,n=11,kind="Temple"}
 	W.anomalies[#W.anomalies+1]={x=120,z=-150,y=22,r=10,n=7,kind="Ruins"}
+	-- ===== v3: richer authored environment (paddies, pond, stairs, maples, mixed forest, well) =====
+	W.paddies={}
+	for _,pc in {{118,118},{152,130},{184,116},{138,152}} do
+		if L.riverDist(pc[1],pc[2])>3 and not L.inLab(pc[1],pc[2],4) then
+			W.paddies[#W.paddies+1]={x=pc[1],z=pc[2],w=rng.range(16,22),d=rng.range(12,16),yaw=rng.range(-.2,.2)}
+		end
+	end
+	W.pond={x=-64,z=112,r=15}
+	W.stairs={{x=0,z=200,steps=8,dir=1,y0=L.height(0,200),y1=L.height(0,224)}}
+	local vc2=L.Zones[3]
+	W.well={x=vc2.x,z=vc2.z}
+	for i=1,3 do W.torii[#W.torii+1]={x=6,z=150+i*16,scale=.85} end
+	W.maples={}
+	for _,c in {{-180,90,26},{-110,70,20},{170,-110,22}} do
+		local placed,tries=0,0
+		while placed<8 and tries<220 do
+			tries+=1
+			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*c[3]
+			local x,z=c[1]+math.cos(a)*rr,c[2]+math.sin(a)*rr
+			if clear(x,z,9) then W.maples[#W.maples+1]={x=x,z=z,s=rng.range(.9,1.5)} placed+=1 end
+		end
+	end
+	-- mixed forest: Poisson-disc spacing, density rises with elevation (no uniform scatter)
+	W.forest={}
+	local cell=18
+	local grid={}
+	local function farEnough(x,z,minD)
+		local gx,gz=math.floor(x/cell),math.floor(z/cell)
+		for ix=gx-1,gx+1 do for iz=gz-1,gz+1 do
+			local b=grid[ix..","..iz]
+			if b then for _,q in b do if (q[1]-x)^2+(q[2]-z)^2<minD*minD then return false end end end
+		end end
+		return true
+	end
+	local function occupy(x,z)
+		local k=math.floor(x/cell)..","..math.floor(z/cell)
+		grid[k]=grid[k] or {}
+		table.insert(grid[k],{x,z})
+	end
+	local kinds={"pine","pine","maple","oak"}
+	local placed,tries=0,0
+	while placed<150 and tries<4200 do
+		tries+=1
+		local x,z=rng.range(-238,238),rng.range(-238,238)
+		if clear(x,z,7) and farEnough(x,z,11) then
+			local density=math.clamp((L.height(x,z)-2)/30,0.25,1)
+			if rng.next()<density then
+				W.forest[#W.forest+1]={x=x,z=z,kind=kinds[rng.int(1,4)],s=rng.range(.8,1.6)}
+				occupy(x,z) placed+=1
+			end
+		end
+	end
 	return W
 end
 
@@ -277,6 +340,23 @@ function L.validate(W)
 		if math.abs(L.height(zn.x,zn.z)-zn.y)>.01 then err(zn.name.." not flat") end
 	end
 	if L.height(L.Half,L.Half)<40 then err("no mountain wall at rim") end
+	-- v3 content checks (additive; existing invariants above are unchanged)
+	for i,o in W.paddies or {} do
+		if not inBounds(o.x,o.z) then err("paddy"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("paddy"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<2 then err("paddy"..i.." in river") end
+	end
+	for i,o in W.maples or {} do
+		if not inBounds(o.x,o.z) then err("maple"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("maple"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<4 then err("maple"..i.." in river") end
+	end
+	for i,o in W.forest or {} do
+		if not inBounds(o.x,o.z) then err("forest"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("forest"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<4 then err("forest"..i.." in river") end
+	end
+	if W.pond and (math.abs(W.pond.x)>L.Half-2 or math.abs(W.pond.z)>L.Half-2) then err("pond oob") end
 	return errs
 end
 return L
