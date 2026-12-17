@@ -42,6 +42,7 @@ L.Roads={ -- polylines of the stone road (width in studs)
 }
 L.River={width=15,depth=4,pts={{-256,178},{-170,163},{-90,156},{-20,152},{50,152},{140,168},{256,160}}}
 L.Bridge={x=22,z=152,length=32,width=8} -- crosses river along z
+L.Params={Forest=150,GroundCover=180,Logs=14}
 
 local function distSeg(px,pz,ax,az,bx,bz)
 	local dx,dz=bx-ax,bz-az
@@ -83,7 +84,19 @@ local function natural(x,z)
 	local rangeNE=ne*42*(0.6+0.4*math.noise(X/50,Z/50,9.2))
 	-- a soft dry valley to the south-west breaks the bowl symmetry
 	local valley=math.exp(-((x+150)^2+(z+40)^2)/9000)*-6
-	return L.BaseY+rolling+mountain+rangeNE+valley
+	local h=L.BaseY+rolling+mountain+rangeNE+valley
+	-- rocky plateaus in the north-east pass: discrete flat tops with irregular edges
+	local passMask=smooth(0,1,(x+z)/300)*smooth(150,240,r)
+	if passMask>0 then
+		local mesa=math.clamp(math.noise(X/46,Z/46,17.7)+.5,0,1)
+		h+=passMask*(math.floor(mesa*3)/3)*18
+	end
+	-- irregular cliff bands: partially quantize tall mountain slopes into stepped ledges
+	local steep=math.clamp((mountain-30)/60,0,1)
+	if steep>0 then
+		h+=(math.floor(h/7)*7-h)*steep*.3
+	end
+	return h
 end
 function L.height(x,z)
 	local h=natural(x,z)
@@ -116,6 +129,21 @@ function L.inLab(x,z,pad) pad=pad or 0 local b=L.Lab return x>=b.x0-pad and x<=b
 function L.inZone(name,x,z)
 	for _,zn in L.Zones do if zn.name==name then return math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz end end
 	return false
+end
+-- distinct environmental regions drive vegetation kind/density + ground cover
+function L.region(x,z)
+	local r=math.sqrt(x*x+z*z)
+	if L.inLab(x,z,0) then return "Lab" end
+	if L.inZone("Village",x,z) or L.inZone("Paddies",x,z) then return "Village" end
+	if L.inZone("Temple",x,z) or L.inZone("Sanctuary",x,z) then return "ShrineMountain" end
+	if L.riverDist(x,z)<10 then return "RiverFalls" end
+	if L.height(x,z)>40 then return "RockyPass" end
+	if math.sqrt((x+64)^2+(z-112)^2)<46 then return "SakuraValley" end
+	for _,g in {{-120,-110,50},{-190,110,40},{170,-70,36}} do
+		if math.sqrt((x-g[1])^2+(z-g[2])^2)<g[3] then return "Bamboo" end
+	end
+	if z<-60 then return "Grassland" end
+	return "Forest"
 end
 
 -- ===== authored placement lists =====
@@ -285,16 +313,49 @@ function L.generate()
 	end
 	local kinds={"pine","pine","maple","oak"}
 	local placed,tries=0,0
-	while placed<150 and tries<4200 do
+	while placed<L.Params.Forest and tries<4200 do
 		tries+=1
 		local x,z=rng.range(-238,238),rng.range(-238,238)
 		if clear(x,z,7) and farEnough(x,z,11) then
+			local reg=L.region(x,z)
 			local density=math.clamp((L.height(x,z)-2)/30,0.25,1)
+			if reg=="Grassland" then density*=.3 elseif reg=="Forest" then density=math.min(1,density*1.3) end
 			if rng.next()<density then
-				W.forest[#W.forest+1]={x=x,z=z,kind=kinds[rng.int(1,4)],s=rng.range(.8,1.6)}
+				local kind=if reg=="RockyPass" then "pine" elseif reg=="SakuraValley" then "maple" elseif reg=="Grassland" then "oak" else kinds[rng.int(1,4)]
+				W.forest[#W.forest+1]={x=x,z=z,kind=kind,s=rng.range(.8,1.6)}
 				occupy(x,z) placed+=1
 			end
 		end
+	end
+	-- ground cover (ferns/tufts/bushes/scree), Poisson-spaced, biome-typed
+	W.groundcover={}
+	local gc,gtries=0,0
+	while gc<L.Params.GroundCover and gtries<5200 do
+		gtries+=1
+		local x,z=rng.range(-236,236),rng.range(-236,236)
+		if clear(x,z,5) and farEnough(x,z,7) then
+			local reg=L.region(x,z)
+			local kind=if reg=="Bamboo" then "fern" elseif reg=="Grassland" then "tuft" elseif reg=="RockyPass" then "scree" else "bush"
+			W.groundcover[#W.groundcover+1]={x=x,z=z,kind=kind,s=rng.range(.6,1.3)}
+			occupy(x,z) gc+=1
+		end
+	end
+	-- fallen logs in the forest
+	W.logs={}
+	local lg=0
+	while lg<L.Params.Logs and gtries<9500 do
+		gtries+=1
+		local x,z=rng.range(-220,220),rng.range(-220,220)
+		if clear(x,z,6) and farEnough(x,z,12) and L.region(x,z)=="Forest" then
+			W.logs[#W.logs+1]={x=x,z=z,yaw=rng.range(0,6.28),len=rng.range(6,11)}
+			occupy(x,z) lg+=1
+		end
+	end
+	-- zen stone arrangements in the shrine courtyard
+	W.stoneClusters={}
+	for i=1,3 do
+		local a=i/3*6.283
+		W.stoneClusters[#W.stoneClusters+1]={x=math.cos(a)*20,z=78+math.sin(a)*16,n=rng.int(3,5)}
 	end
 	return W
 end
@@ -360,6 +421,18 @@ function L.validate(W)
 		if L.riverDist(o.x,o.z)<4 then err("forest"..i.." in river") end
 	end
 	if W.pond and (math.abs(W.pond.x)>L.Half-2 or math.abs(W.pond.z)>L.Half-2) then err("pond oob") end
+	for i,o in W.groundcover or {} do
+		if not inBounds(o.x,o.z) then err("groundcover"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("groundcover"..i.." in lab") end
+	end
+	for i,o in W.logs or {} do
+		if not inBounds(o.x,o.z) then err("log"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("log"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<3 then err("log"..i.." in river") end
+	end
+	for i,o in W.stoneClusters or {} do
+		if not inBounds(o.x,o.z) then err("stoneCluster"..i.." oob") end
+	end
 	return errs
 end
 return L

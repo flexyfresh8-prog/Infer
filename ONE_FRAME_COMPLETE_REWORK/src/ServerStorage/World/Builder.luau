@@ -82,12 +82,10 @@ function B.lighting()
 	local a=Instance.new("Atmosphere")
 	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
 	a.Parent=Lighting
-	for _,n in {"OF_CC","OF_Bloom","OF_DOF","OF_Sky"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
-	local cc=Instance.new("ColorCorrectionEffect") cc.Name="OF_CC"
-	cc.Brightness=.02 cc.Contrast=.12 cc.Saturation=-.06 cc.TintColor=RGB(214,206,236) cc.Parent=Lighting
-	local bl=Instance.new("BloomEffect") bl.Name="OF_Bloom" bl.Intensity=.5 bl.Size=24 bl.Threshold=1.6 bl.Parent=Lighting
-	local dof=Instance.new("DepthOfFieldEffect") dof.Name="OF_DOF" dof.FarIntensity=.12 dof.FocusDistance=60 dof.InFocusRadius=40 dof.NearIntensity=.05 dof.Parent=Lighting
-	local sky=Instance.new("Sky") sky.Name="OF_Sky"
+	-- Grade/Bloom/DOF/SunRays are owned client-side by World/Atmosphere (quality-scaled). Server sets only
+	-- base light + atmosphere + sky here, so we never double-apply post effects.
+	for _,n in {"OF_CC","OF_Bloom","OF_DOF"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+	local sky=Lighting:FindFirstChild("OF_Sky") or Instance.new("Sky") sky.Name="OF_Sky"
 	sky.SkyboxBk="rbxasset://textures/sky/sky51_bk.tex" sky.SkyboxDn="rbxasset://textures/sky/sky51_dn.tex"
 	sky.SkyboxFt="rbxasset://textures/sky/sky51_ft.tex" sky.SkyboxLf="rbxasset://textures/sky/sky51_lf.tex"
 	sky.SkyboxRt="rbxasset://textures/sky/sky51_rt.tex" sky.SkyboxUp="rbxasset://textures/sky/sky51_up.tex"
@@ -95,21 +93,25 @@ function B.lighting()
 end
 
 -- ===== Terrain =====
+local function moisture(x,z) return math.noise(x/110+3.7,z/110,L.Seed*.001+5) end
 local function columnMaterial(x,z,h,top)
 	if top.road then return M.Cobblestone end
 	if top.river then return M.Mud end
 	if h>115 then return M.Snow end
 	if h>45 or top.slope>.75 then return M.Rock end
+	if top.near and h<L.BaseY+3 then return M.Sand end          -- gravel banks beside water
+	if top.slope>.5 and h>14 then return M.Slate end            -- scree at cliff feet
 	if h>22 then return M.Slate end
 	local zn=top.zone
 	if zn=="Sanctuary" then return M.Slate elseif zn=="Arena" or zn=="Ruins" then return M.Basalt
-	elseif zn=="Village" then return M.Ground end
-	if top.near then return M.Mud end
-	return M.Grass
+	elseif zn=="Village" or zn=="Paddies" then return M.Ground end
+	if moisture(x,z)>.12 then return M.LeafyGrass end           -- lush forest floor
+	return M.Grass                                              -- drier grassland
 end
 function B.terrain(progress)
 	local T=workspace.Terrain
 	T:Clear()
+	T.WaterColor=RGB(38,52,74) T.WaterTransparency=.55 T.WaterReflectance=.6 T.WaterWaveSize=.12 T.WaterWaveSpeed=6
 	local step,half=L.Step,L.Half
 	local bottom=-24
 	local c={n=0}
@@ -170,6 +172,30 @@ local function lantern(f,o)
 	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
 	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
 end
+local function gableRoof(m,cf,w,d,baseY,rh,col)
+	-- curved East-Asian profile: steep upper slope easing to a shallow, upturned eave (2 segments/side)
+	local over=2.8
+	local span=d+over*2
+	local half=span*.5
+	local W=w+over*2
+	local split=.55
+	local upY=rh*.72
+	local loY=rh*.28
+	local upZ=half*split
+	local loZ=half*(1-split)
+	for _,sd in {-1,1} do
+		local upPitch=math.atan2(upY,upZ)
+		local upLen=math.sqrt(upY*upY+upZ*upZ)+.4
+		part(m,"RoofUp",V(W,.8,upLen),cf*CF(0,baseY+rh-upY*.5,sd*upZ*.5)*A(sd*upPitch,0,0),col or C.roof,M.Slate)
+		local loPitch=math.atan2(loY,loZ)*.6
+		local loLen=math.sqrt(loY*loY+loZ*loZ)+.5
+		part(m,"RoofLo",V(W,.8,loLen),cf*CF(0,baseY+loY*.5,sd*(upZ+loZ*.5))*A(sd*loPitch,0,0),col or C.roof,M.Slate)
+		part(m,"Eave",V(W,.5,1.9),cf*CF(0,baseY+.1,sd*(half+.6))*A(-sd*.34,0,0),C.roof,M.Slate,{decor=true})
+		part(m,"Bracket",V(W,.4,.5),cf*CF(0,baseY-.35,sd*(half-.2)),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Ridge",V(W+.8,.8,1.3),cf*CF(0,baseY+rh+.3,0),C.stoneDark,M.Slate,{decor=true})
+	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.4,1.6,1.4),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
+end
 local function shrine(f,o,sanct)
 	local x,z=o.x,o.z
 	local y=ground(x,z)
@@ -184,14 +210,7 @@ local function shrine(f,o,sanct)
 	part(m,"SideWallL",V(.8,8,o.d-2),CF(x-o.w*.5+1,top+4,z),C.wood,M.Wood)
 	part(m,"SideWallR",V(.8,8,o.d-2),CF(x+o.w*.5-1,top+4,z),C.wood,M.Wood)
 	part(m,"Beam",V(o.w+1,1,o.d+1),CF(x,top+8.5,z),C.wood,M.Wood)
-	-- gable roof: two pitched slabs
-	local pitch=.5
-	local half=(o.d+8)*.5/math.cos(pitch)
-	for _,sd in {-1,1} do
-		part(m,"Roof",V(o.w+8,1,half),CF(x,top+11.2,z+sd*(o.d+8)*.25)*A(sd*pitch,0,0),C.roof,M.Slate)
-	end
-	part(m,"Ridge",V(o.w+9,.9,1.2),CF(x,top+13.4,z),C.stoneDark,M.Slate,{decor=true})
-	for _,sd in {-1,1} do part(m,"Ornament",V(1.6,1.8,1.6),CF(x+sd*(o.w*.5+4),top+13.6,z),C.gold,M.Metal,{decor=true}) end
+	gableRoof(m,CF(x,top,z),o.w,o.d,9,3.6)
 	-- offering box and a single warm accent
 	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
 	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
@@ -223,30 +242,29 @@ local function pagoda(f,o)
 	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
 	addLight(lamp,40,1.2,RGB(200,50,70))
 end
-local function gableRoof(m,cf,w,d,baseY,rh,col)
-	local over=2.6
-	local span=d+over*2
-	local half=span*.5
-	local pitch=math.atan2(rh,half)
-	local slopeLen=math.sqrt(rh*rh+half*half)+.6
-	for _,sd in {-1,1} do
-		part(m,"Roof",V(w+over*2,.8,slopeLen),cf*CF(0,baseY+rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
-		part(m,"Eave",V(w+over*2,.55,1.8),cf*CF(0,baseY+.15,sd*(half+.5))*A(-sd*.30,0,0),C.roof,M.Slate,{decor=true})
-		part(m,"Bracket",V(w+over*2,.4,.5),cf*CF(0,baseY-.3,sd*(half-.2)),C.wood,M.Wood,{decor=true})
-	end
-	part(m,"Ridge",V(w+over*2+.8,.75,1.2),cf*CF(0,baseY+rh+.25,0),C.stoneDark,M.Slate,{decor=true})
-	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.3,1.5,1.3),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
-end
 local function house(f,h)
 	local y=ground(h.x,h.z)
 	local m=Instance.new("Model") m.Name="House" m.Parent=f
 	local cf=CF(h.x,y,h.z)*A(0,h.yaw,0)
 	local function p(name,size,off,color,mat,o) return part(m,name,size,cf*CF(off),color,mat,o) end
-	p("Foundation",V(h.w+1,1.2,h.d+1),V(0,.6,0),C.stoneDark,M.Slate)
-	p("Walls",V(h.w,6,h.d),V(0,4.2,0),C.paper,M.Fabric)
-	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.2,.7),V(sx*h.w*.5,4.3,sz*h.d*.5),C.wood,M.Wood) end end
-	p("Door",V(2.6,4.4,.3),V(0,3.4,-h.d*.5-.1),C.wood,M.Wood,{decor=true})
-	gableRoof(m,cf,h.w,h.d,7.6,2.8)
+	p("Foundation",V(h.w+1.4,1.4,h.d+1.4),V(0,.7,0),C.stoneDark,M.Slate)
+	p("Veranda",V(h.w+2.4,.5,2.4),V(0,1.5,-h.d*.5-1.2),C.woodLight,M.WoodPlanks)
+	for _,sx in {-1,1} do p("VerandaPost",V(.4,3,.4),V(sx*(h.w*.5+1),3,-h.d*.5-2.2),C.wood,M.Wood,{decor=true}) end
+	p("Walls",V(h.w,6,h.d),V(0,4.4,0),C.paper,M.Fabric)
+	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.4,.7),V(sx*h.w*.5,4.4,sz*h.d*.5),C.wood,M.Wood) end end
+	p("BandLo",V(h.w+.2,.5,h.d+.2),V(0,2.2,0),C.wood,M.Wood,{decor=true})
+	p("BandHi",V(h.w+.2,.5,h.d+.2),V(0,6.8,0),C.wood,M.Wood,{decor=true})
+	for _,sx in {-1,1} do
+		p("Shoji",V(.25,3,h.d*.55),V(sx*(h.w*.5+.12),4.6,0),C.paper,M.SmoothPlastic,{decor=true,noShadow=true})
+		for k=-1,1 do p("Mullion",V(.3,3,.12),V(sx*(h.w*.5+.14),4.6,k*h.d*.18),C.wood,M.Wood,{decor=true}) end
+		p("MullionH",V(.3,.12,h.d*.55),V(sx*(h.w*.5+.14),4.6,0),C.wood,M.Wood,{decor=true})
+	end
+	p("Step1",V(3.4,.5,1.4),V(0,.25,-h.d*.5-2.6),C.stone,M.Slate)
+	p("Step2",V(3,.5,1.2),V(0,.75,-h.d*.5-1.9),C.stone,M.Slate)
+	p("DoorFrame",V(3.2,4.8,.4),V(0,3.8,-h.d*.5-.05),C.wood,M.Wood,{decor=true})
+	p("Door",V(2.4,4.2,.25),V(0,3.5,-h.d*.5-.2),C.woodLight,M.Wood,{decor=true})
+	p("Noren",V(2.8,1.2,.1),V(0,5.6,-h.d*.5-.3),C.verm,M.Fabric,{decor=true,noShadow=true})
+	gableRoof(m,cf,h.w,h.d,7.8,3)
 end
 local function pillar(f,o)
 	local y=ground(o.x,o.z)
@@ -430,6 +448,39 @@ local function well(f,o)
 	part(m,"Beam",V(4.4,.5,.6),CF(o.x,y+5,o.z),C.wood,M.Wood)
 	gableRoof(m,CF(o.x,y+5,o.z),4.4,3,0,1.4)
 end
+local function groundcover(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	if o.kind=="fern" then
+		for i=1,3 do local a=i/3*6.283 part(f,"Fern",V(1.6*s,.5*s,.5*s),CF(o.x+math.cos(a)*.6*s,y+.3*s,o.z+math.sin(a)*.6*s)*A(0,a,.3),C.bambooLeaf,M.Grass,{decor=true,noShadow=true}) end
+	elseif o.kind=="tuft" then
+		part(f,"Tuft",V(1.4*s,.9*s,1.4*s),CF(o.x,y+.4*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball})
+	elseif o.kind=="scree" then
+		for i=1,3 do part(f,"Scree",V(.9*s,.6*s,.8*s),CF(o.x+(i-2)*.7*s,y+.3*s,o.z+(i%2)*.5*s)*A(.2,i,.1),C.stone,M.Rock,{decor=true}) end
+	else
+		part(f,"Bush",V(2.2*s,1.4*s,2.2*s),CF(o.x,y+.7*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+	end
+end
+local function fallenLog(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="FallenLog" m.Parent=f
+	local p=Instance.new("Part") p.Name="Log" p.Shape=Enum.PartType.Cylinder p.Size=V(o.len,1.1,1.1)
+	p.Anchored=true p.Color=C.trunk p.Material=M.Wood p.CanCollide=true p.CanQuery=false p.CanTouch=false
+	p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	p.CFrame=CF(o.x,y+.55,o.z)*A(0,o.yaw,0)
+	p.Parent=m
+	part(m,"Moss",V(o.len*.5,.3,1.2),CF(o.x,y+1.05,o.z)*A(0,o.yaw,0),C.moss,M.Grass,{decor=true,noShadow=true})
+end
+local function stoneCluster(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="StoneArrangement" m.Parent=f
+	cyl(m,"Gravel",.2,7,CF(o.x,y+.1,o.z),C.stone,M.Sand,{decor=true,noShadow=true})
+	for i=1,o.n do
+		local a=i/o.n*6.283
+		local r=1.5+(i%2)*1.2
+		part(m,"Stone",V(1.4,1.8+(i%3)*.5,1.2),CF(o.x+math.cos(a)*r,y+.9,o.z+math.sin(a)*r)*A(.1,a,.15),C.stoneDark,M.Slate,{decor=true})
+	end
+end
 function B.sanctuaryZone(f,W)
 	local s=W.sanctuary
 	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
@@ -475,6 +526,9 @@ function B.build(log)
 	if W.well then well(fStruct,W.well) end
 	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
 	for _,o in W.forest or {} do forestTree(fVeg,o) yield(1,40,c) end
+	for _,o in W.groundcover or {} do groundcover(fVeg,o) yield(1,60,c) end
+	for _,o in W.logs or {} do fallenLog(fVeg,o) end
+	for _,o in W.stoneClusters or {} do stoneCluster(fStruct,o) end
 	for _,o in W.props do prop(fStruct,o) end
 	for _,o in W.anomalies do anomaly(fStruct,o) end
 	B.sanctuaryZone(fStruct,W)
@@ -483,5 +537,13 @@ function B.build(log)
 	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,layoutErrors=#errs}
 	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
 	return stats
+end
+-- Cleanup + regeneration support: tear down the generated world so B.build can run again.
+function B.reset()
+	local f=workspace:FindFirstChild("OF_World")
+	if f then f:Destroy() end
+	workspace.Terrain:Clear()
+	workspace:SetAttribute("OF_WorldBuilt",nil)
+	root=nil lit=0 emitters=0 vegN=0
 end
 return B
