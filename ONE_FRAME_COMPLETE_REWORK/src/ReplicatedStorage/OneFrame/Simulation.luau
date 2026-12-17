@@ -4,6 +4,7 @@ local T=require(script.Parent.Tuning)
 local Motion=require(script.Parent.Motion)
 local Routes=require(script.Parent.Route.Routes)
 local Reactions=require(script.Parent.Route.Reactions)
+local F=require(script.Parent.Flight)
 local S={}
 S.AttackOrder=Motion.AttackOrder
 S.AttackIds=Motion.AttackIds
@@ -53,6 +54,7 @@ function S.new(pos,yaw)
 		buffer=0,bufferUntil=0,counterUntil=0,dashClock=-1e6,
 		reactId=0,reactStart=-1,reactDirX=0,reactDirZ=0,reactPower=1,reactSide=1,
 		poise=0,poiseClock=0,invulnUntil=0,lastHitClock=-1e6}
+	F.init(s)
 	S.geometry(s)
 	s.oldBase,s.oldTip=s.base,s.tip
 	return s
@@ -172,6 +174,7 @@ S.reactionOf=reactionOf
 function S.react(s,name,dx,dz,power,side)
 	local id=Reactions.Ids[name]
 	if not id then return false end
+	F.abort(s)
 	local m=math.sqrt(dx*dx+dz*dz)
 	if m<1e-4 then dx,dz=0,1 m=1 end
 	s.reactId=id s.reactStart=s.clock+1
@@ -189,10 +192,10 @@ end
 function S.invulnerable(s) return s.clock<s.invulnUntil end
 
 local function move(s,i,p)
-	s.flight=i.fly==true
 	local routeName,routeT=routeOf(s)
 	local react,reactT,reactDef=reactionOf(s)
 	local stunned=react~=nil and reactT<reactDef.stun
+	if react then F.abort(s) else F.edge(s,i) end
 	local delta=if stunned then 0 else D.wrap((i.yaw or s.yaw)-s.yaw)
 	s.turn+=clamp(delta*16-s.turn,-h*92,h*92)
 	s.turn=clamp(s.turn,-8,8)
@@ -235,7 +238,12 @@ local function move(s,i,p)
 		if not s.flight and math.abs(s.dir.Y)<.01 then wanted+=Y*(v.Y-T.Gravity*h) end
 		v+=cap(wanted-v,460*h)
 	elseif s.flight then
-		v+=cap(direction*T.Fly-v,105*drive*h)
+		local gd=nil
+		if p and s.flightPhase==4 then
+			local q=workspace:Raycast(s.pos,-Y*80,p)
+			gd=q and math.max(0,s.pos.Y-q.Position.Y-T.Height) or nil
+		end
+		v=F.step(s,i,h,v,gd,drive)
 	else
 		local speed=if i.sprint then T.Sprint else T.Walk
 		local xz=planar(v)
@@ -262,6 +270,7 @@ local function move(s,i,p)
 	end
 	s.vel=cap(v,112)
 	resolve(s,s.vel*h,p)
+	if s.flightPhase>0 and s.ground and s.flightPhase~=1 then F.touchdown(s) end
 	s.groundAge=if s.ground then s.groundAge+h else 0
 	s.stability+=((s.ground and 1 or .67)-.26*s.land-.16*math.abs(s.turn)/8-s.stability)*.15
 end
@@ -336,7 +345,7 @@ local function steer(s,i)
 				if name=="Parry" then s.counterUntil=0 end
 				currentMove=nextMove current=name
 				elapsed=0
-			elseif bufferable and fresh and requested~=drawId then
+			elseif bufferable and fresh then
 				s.buffer=requested
 				s.bufferUntil=s.clock+math.ceil(Routes.BufferHold*T.Hz)
 			end
@@ -364,6 +373,10 @@ local function steer(s,i)
 		if currentMove and currentMove.equip==true and elapsed>=currentMove.total then s.weaponDrawn=true end
 		if currentMove and currentMove.equip==false and elapsed>=currentMove.total then s.weaponDrawn=false end
 		s.attackId=0
+		if s.weaponDrawn then
+			local recent=s.lastAttackId>0 and (s.clock-s.attackStart)*h<5
+			target=if s.exertion<25 then T.StanceLow elseif recent then T.StancePost else T.Idle
+		end
 	end
 	-- A single authored action owns the sword. Direct limb and aim fields are ignored.
 	s.active=1
@@ -378,7 +391,7 @@ local function steer(s,i)
 	local q=s.aim+s.omega*h
 	s.aim=q:Max(T.MinAim):Min(T.MaxAim)
 	s.omega=V(q.X==s.aim.X and s.omega.X or 0,q.Y==s.aim.Y and s.omega.Y or 0,q.Z==s.aim.Z and s.omega.Z or 0)
-	s.exertion=clamp(s.exertion+h*((attacking and 3 or 9)-torque.Magnitude*.054-(s.stepLeft>0 and 15 or 0)),0,100)
+	s.exertion=clamp(s.exertion+h*((attacking and 3 or 9)-torque.Magnitude*.054-(s.stepLeft>0 and 15 or 0)-F.drain(s)),0,100)
 end
 
 function S.step(s,i,world)

@@ -23,4 +23,11 @@ return table.freeze({
 	-- Two-handed ready angle: blade tracks forward across the left shoulder line.
 	Idle=Vector3.new(1.05,.28,.18), MinAim=Vector3.new(-2.65,-1.32,0),
 	MaxAim=Vector3.new(2.48,1.46,1),
+	-- Flight (authored, server-validated). Speeds studs/s, angles radians.
+	FlySpeed=26, FlyBoostSpeed=42, FlyAccel=58, FlyBrake=88, FlyVert=16,
+	FlyTakeoff=.5, FlyRise=12, FlyHoverRate=6, FlyCeiling=235,
+	FlyDrain=11.4, FlyBoostDrain=2.2, FlyHoverDrain=10.2, FlyMin=12, FlyRecover=25,
+	FlyTakeoffCost=8, FlyLandRate=17, FlyFlare=6, FlyBoostRate=3,
+	FlyBankMax=.55, FlyBankGain=.07, FlyBankRate=7, FlyPitchMax=.34, FlyPitchGain=.012,
+	StanceLow=Vector3.new(.92,.08,.10), StancePost=Vector3.new(1.14,.36,.22),
 })

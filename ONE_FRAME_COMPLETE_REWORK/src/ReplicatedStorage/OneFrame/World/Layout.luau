@@ -7,6 +7,8 @@ local L={}
 L.Seed=20260101
 L.Half=256            -- terrain covers [-Half,Half]^2
 L.Step=4              -- terrain column width (voxel size)
+L.StepFine=2          -- finer columns inside the play radius (smoother slopes, same voxel grid)
+L.FineRadius=122      -- half-extent of the fine-grid box
 L.BaseY=1             -- matches the lab floor top
 L.Lab={x0=-50,x1=50,z0=-140,z1=22}
 
@@ -39,9 +41,12 @@ L.Roads={ -- polylines of the stone road (width in studs)
 	{width=6,pts={{46,76},{90,70},{120,62},{150,56}}},                          -- sanctuary -> village
 	{width=6,pts={{-46,76},{-90,60},{-120,48},{-140,40}}},                      -- sanctuary -> arena
 	{width=6,pts={{22,112},{22,140},{22,170},{10,196},{0,210},{0,226}}},        -- sanctuary -> bridge -> temple
+	{width=5,pts={{150,56},{146,96},{140,132},{140,168},{134,196},{104,214},{34,226}}}, -- village -> second bridge -> temple loop
 }
 L.River={width=15,depth=4,pts={{-256,178},{-170,163},{-90,156},{-20,152},{50,152},{140,168},{256,160}}}
 L.Bridge={x=22,z=152,length=32,width=8} -- crosses river along z
+L.Bridges={L.Bridge,{x=140,z=168,length=34,width=7}} -- second crossing: village -> temple loop
+L.Lakes={{x=-176,z=-34,r=24,depth=2.6}} -- still lake in the western grassland/forest edge
 L.Params={Forest=150,GroundCover=180,Logs=14}
 L.PropParams={Village=1,Forest=1,Shrine=1,Road=1,River=1,Story=1,MaxProps=650}
 
@@ -60,6 +65,11 @@ function L.distPoly(px,pz,pts)
 	return best
 end
 function L.riverDist(x,z) return L.distPoly(x,z,L.River.pts)-L.River.width*.5 end -- <0 inside water
+function L.lakeDist(x,z)
+	local best=1e9
+	for _,lk in L.Lakes do best=math.min(best,math.sqrt((x-lk.x)^2+(z-lk.z)^2)-lk.r) end
+	return best
+end
 function L.roadDist(x,z)
 	local best=1e9
 	for _,r in L.Roads do best=math.min(best,L.distPoly(x,z,r.pts)-r.width*.5) end
@@ -111,6 +121,10 @@ function L.height(x,z)
 	-- still-pond pad: flatten a small disc so the water surface sits level
 	local pd=math.sqrt((x+64)^2+(z-112)^2)
 	if pd<20 then h=h+(1-h)*(1-smooth(12,20,pd)) end
+	for _,lk in L.Lakes do
+		local d=math.sqrt((x-lk.x)^2+(z-lk.z)^2)
+		if d<lk.r+10 then h=h+((L.BaseY-lk.depth)-h)*(1-smooth(lk.r-6,lk.r+8,d)) end
+	end
 	local rd=L.riverDist(x,z)
 	if rd<14 then
 		-- carve a bank down to river bed, steeper near the water
@@ -138,6 +152,7 @@ function L.region(x,z)
 	if L.inZone("Village",x,z) or L.inZone("Paddies",x,z) then return "Village" end
 	if L.inZone("Temple",x,z) or L.inZone("Sanctuary",x,z) then return "ShrineMountain" end
 	if L.riverDist(x,z)<10 then return "RiverFalls" end
+	if L.lakeDist(x,z)<6 then return "RiverFalls" end
 	if L.height(x,z)>40 then return "RockyPass" end
 	if math.sqrt((x+64)^2+(z-112)^2)<46 then return "SakuraValley" end
 	for _,g in {{-120,-110,50},{-190,110,40},{170,-70,36}} do
@@ -180,6 +195,7 @@ function L.planProps(W)
 		local rd=L.riverDist(x,z)
 		if o.bank then if rd<-0.5 or rd>7 then return false end
 		elseif rd<(o.waterPad or 2) then return false end
+		if L.lakeDist(x,z)<(o.waterPad or 2) then return false end
 		local road=L.roadDist(x,z)
 		if o.roadside then if road<2.5 or road>9 then return false end
 		elseif road<(o.roadPad or 3) then return false end
@@ -297,6 +313,8 @@ function L.generate()
 	local W={torii={},lanterns={},houses={},bamboo={},sakura={},pillars={},dummies={},anomalies={},rocks={},props={},
 		shrine={x=0,z=100,w=22,d=14,facing=0},spawn={x=0,z=62},
 		sanctuary={x=0,z=78,w=84,d=76},pagoda={x=0,z=228}}
+	W.towers={{x=118,z=96,yaw=0},{x=-104,z=88,yaw=0}}
+	W.waterfall={x=-236,z=176,tiers=3}
 	-- torii: entrance gate to the sanctuary, a second processional gate, one at the temple stairs
 	W.torii[#W.torii+1]={x=0,z=44,scale=1.15}
 	W.torii[#W.torii+1]={x=0,z=64,scale=1}
@@ -357,6 +375,7 @@ function L.generate()
 		if math.abs(x)>L.Half-8 or math.abs(z)>L.Half-8 then return false end
 		if L.inLab(x,z,6) then return false end
 		if L.riverDist(x,z)<(pad or 6) then return false end
+		if L.lakeDist(x,z)<(pad or 6) then return false end
 		if L.roadDist(x,z)<4 then return false end
 		for _,zn in L.Zones do
 			if math.abs(x-zn.x)<zn.rx+4 and math.abs(z-zn.z)<zn.rz+4 then return false end
@@ -590,6 +609,23 @@ function L.validate(W)
 		if #W.propPlan<150 then err("too few props: "..#W.propPlan) end
 		if kinds<18 then err("too little prop variety: "..kinds) end
 	end
+	-- v3 content: lakes, watchtowers, second bridge, cascade waterfall
+	for i,lk in L.Lakes do
+		if math.abs(lk.x)>L.Half-2 or math.abs(lk.z)>L.Half-2 then err("lake"..i.." oob") end
+		if L.inLab(lk.x,lk.z,0) then err("lake"..i.." in lab") end
+		if L.height(lk.x,lk.z)>L.BaseY-lk.depth+.5 then err("lake"..i.." bed not carved") end
+	end
+	for i,t in W.towers or {} do
+		if math.abs(t.x)>L.Half-2 or math.abs(t.z)>L.Half-2 then err("tower"..i.." oob") end
+		if L.inLab(t.x,t.z,0) then err("tower"..i.." in lab") end
+		if L.riverDist(t.x,t.z)<2 then err("tower"..i.." in river") end
+		if L.slope(t.x,t.z)>.5 then err("tower"..i.." steep") end
+	end
+	for i,b in L.Bridges do
+		if L.riverDist(b.x,b.z)>-1 then err("bridge"..i.." centre not over water") end
+		if L.riverDist(b.x,b.z-b.length*.5-2)<1 or L.riverDist(b.x,b.z+b.length*.5+2)<1 then err("bridge"..i.." ends in water") end
+	end
+	if W.waterfall and (math.abs(W.waterfall.x)>L.Half-2 or math.abs(W.waterfall.z)>L.Half-2) then err("waterfall oob") end
 	return errs
 end
 return L

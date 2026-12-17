@@ -58,7 +58,8 @@ function P.accept(rec,now,seq,stamp,i)
 end
 local vectors={"lastPoint","lastNormal","lastImpulse","pos","vel","omega","aim","desired","swingFrom","dir","normal","linear","angular","impulse","correction"}
 local scalars={"lastEngagement","clock","carry","yaw","turn","engaged","active","stability","step","stepLeft","cool","vitality","exertion","burst","land","groundAge","gripStrength","attackId","lastAttackId","attackStart","attackCooldown",
-	"buffer","bufferUntil","counterUntil","dashClock","reactId","reactStart","reactDirX","reactDirZ","reactPower","reactSide","poise","poiseClock","invulnUntil","lastHitClock"}
+	"buffer","bufferUntil","counterUntil","dashClock","reactId","reactStart","reactDirX","reactDirZ","reactPower","reactSide","poise","poiseClock","invulnUntil","lastHitClock",
+	"flightPhase","flightBank","flightPitch","flightAlt","flightBoost","flightClock","flightLock"}
 local flags={"flight","ground","drive","contact","weaponDrawn"}
 local size=(#vectors*3+#scalars+18+10)*4+#flags
 function P.pack(s)
