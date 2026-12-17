@@ -32,6 +32,7 @@ L.Zones={
 	{name="Arena",x=-140,z=40,rx=40,rz=40,y=1,blend=24},
 	{name="Temple",x=0,z=226,rx=34,rz=26,y=12,blend=22},
 	{name="Ruins",x=120,z=-150,rx=26,rz=26,y=1,blend=18},
+	{name="Paddies",x=150,z=132,rx=48,rz=30,y=1.5,blend=18},
 }
 L.Roads={ -- polylines of the stone road (width in studs)
 	{width=7,pts={{0,48},{0,30},{0,22}}},                                       -- sanctuary -> lab
@@ -93,7 +94,9 @@ function L.height(x,z)
 		local w=1-smooth(0,zn.blend,d)
 		if w>0 then h=h+(zn.y-h)*w end
 	end
-	-- roads sit slightly lower than surroundings for a worn-in look? keep flush: no carve.
+	-- still-pond pad: flatten a small disc so the water surface sits level
+	local pd=math.sqrt((x+64)^2+(z-112)^2)
+	if pd<20 then h=h+(1-h)*(1-smooth(12,20,pd)) end
 	local rd=L.riverDist(x,z)
 	if rd<14 then
 		-- carve a bank down to river bed, steeper near the water

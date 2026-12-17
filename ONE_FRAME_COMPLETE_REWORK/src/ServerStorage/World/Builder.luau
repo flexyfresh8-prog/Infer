@@ -17,7 +17,34 @@ local C={
 	verm=RGB(122,30,42), roof=RGB(30,32,50), gold=RGB(170,138,80), paper=RGB(190,180,170), bamboo=RGB(52,76,60),
 	bambooLeaf=RGB(58,92,70), trunk=RGB(40,28,34), sakura=RGB(168,100,134), sakuraPale=RGB(206,150,170),
 	crimson=RGB(138,22,44), violet=RGB(104,52,176), fire=RGB(214,140,70),
+	pine=RGB(46,78,52), leaf=RGB(64,96,58), maple=RGB(178,60,48),
 }
+
+local CFG
+pcall(function() CFG=require(RS.OneFrame.Config) end)
+local PARTICLE_BUDGET=math.clamp((CFG and CFG.ParticleRate) or 120,40,220)
+local LIGHT_MAX=26
+local emitters=0
+local lit=0
+local vegN=0
+local function addLight(parent,range,brightness,color)
+	if lit>=LIGHT_MAX then return nil end
+	local l=Instance.new("PointLight") l.Range=range l.Brightness=brightness l.Color=color l.Shadows=false l.Parent=parent
+	lit+=1
+	return l
+end
+local function petals(parent,color,rate)
+	if emitters>=PARTICLE_BUDGET then return end
+	emitters+=1
+	local a=Instance.new("Attachment") a.Parent=parent
+	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/sparkles_main.dds"
+	e.Rate=rate e.Lifetime=NumberRange.new(4,7) e.Speed=NumberRange.new(.5,1.5) e.SpreadAngle=Vector2.new(180,180)
+	e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,.35),NumberSequenceKeypoint.new(1,.2)})
+	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.2),NumberSequenceKeypoint.new(.8,.4),NumberSequenceKeypoint.new(1,1)})
+	e.Color=ColorSequence.new(color) e.LightEmission=.15 e.Drag=1.5 e.Acceleration=Vector3.new(0,-1.2,0)
+	e.RotSpeed=NumberRange.new(-60,60) e.Rotation=NumberRange.new(0,360) e.LockedToPart=false e.Parent=a
+	return e
+end
 
 local root -- Folder in workspace
 local function folder(name,parent)
@@ -55,6 +82,16 @@ function B.lighting()
 	local a=Instance.new("Atmosphere")
 	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
 	a.Parent=Lighting
+	for _,n in {"OF_CC","OF_Bloom","OF_DOF","OF_Sky"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+	local cc=Instance.new("ColorCorrectionEffect") cc.Name="OF_CC"
+	cc.Brightness=.02 cc.Contrast=.12 cc.Saturation=-.06 cc.TintColor=RGB(214,206,236) cc.Parent=Lighting
+	local bl=Instance.new("BloomEffect") bl.Name="OF_Bloom" bl.Intensity=.5 bl.Size=24 bl.Threshold=1.6 bl.Parent=Lighting
+	local dof=Instance.new("DepthOfFieldEffect") dof.Name="OF_DOF" dof.FarIntensity=.12 dof.FocusDistance=60 dof.InFocusRadius=40 dof.NearIntensity=.05 dof.Parent=Lighting
+	local sky=Instance.new("Sky") sky.Name="OF_Sky"
+	sky.SkyboxBk="rbxasset://textures/sky/sky51_bk.tex" sky.SkyboxDn="rbxasset://textures/sky/sky51_dn.tex"
+	sky.SkyboxFt="rbxasset://textures/sky/sky51_ft.tex" sky.SkyboxLf="rbxasset://textures/sky/sky51_lf.tex"
+	sky.SkyboxRt="rbxasset://textures/sky/sky51_rt.tex" sky.SkyboxUp="rbxasset://textures/sky/sky51_up.tex"
+	sky.StarCount=3000 sky.SunAngularSize=11 sky.MoonAngularSize=14 sky.Parent=Lighting
 end
 
 -- ===== Terrain =====
@@ -84,9 +121,15 @@ function B.terrain(progress)
 			for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
 			local mat=columnMaterial(x,z,h,top)
 			local height=h-bottom
-			T:FillBlock(CF(x,bottom+height*.5,z),V(step,height,step),mat)
+			local cap=math.min(4,height)
+			local sub=mat
+			if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
+			if height>cap+.5 then
+				T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub)
+			end
+			T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
 			if rd<0 and h<L.BaseY-1 then -- river water
-				T:FillBlock(CF(x,(-.2+h)*.5+.0,z),V(step,math.max(1,-.2-h),step),M.Water)
+				T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
 			end
 			yield(1,260,c)
 		end
@@ -113,7 +156,6 @@ local function torii(f,o)
 	-- gold fittings: restrained
 	for _,sd in {-1,1} do part(m,"Fitting",V(.5*s,.5*s,1.45*s),CF(o.x+sd*w*.5,y+h*.78,o.z),C.gold,M.Metal,{decor=true}) end
 end
-local lit=0
 local function lantern(f,o)
 	local y=ground(o.x,o.z)
 	local m=Instance.new("Model") m.Name="Lantern" m.Parent=f
@@ -123,8 +165,7 @@ local function lantern(f,o)
 	local fire=part(m,"Flame",V(.9,.9,.9),CF(o.x,y+4.3,o.z),C.fire,o.lit and M.Neon or M.Slate,{decor=true,noShadow=true})
 	if o.lit then
 		fire.Transparency=.15
-		local l=Instance.new("PointLight") l.Range=16 l.Brightness=.9 l.Color=RGB(230,150,90) l.Shadows=false l.Parent=fire
-		lit+=1
+		addLight(fire,16,.9,RGB(230,150,90))
 	else fire.Color=C.stoneDark end
 	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
 	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
@@ -154,7 +195,7 @@ local function shrine(f,o,sanct)
 	-- offering box and a single warm accent
 	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
 	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
-	local l=Instance.new("PointLight") l.Range=26 l.Brightness=1.1 l.Color=RGB(220,140,90) l.Shadows=false l.Parent=lamp
+	addLight(lamp,26,1.1,RGB(220,140,90))
 	-- sanctuary courtyard paving
 	for i=-3,3 do for j=-3,3 do
 		if (i+j)%2==0 then part(f,"Flag",V(9,.12,9),CF(sanct.x+i*10,ground(sanct.x+i*10,sanct.z+j*9)+.06,sanct.z-8+j*9),C.stone,M.Slate,{decor=true,noShadow=true}) end
@@ -180,7 +221,21 @@ local function pagoda(f,o)
 	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
 	for i=1,3 do cyl(m,"Ring",.35,2.4-i*.5,CF(o.x,base+1.5+i*1.9,o.z),C.gold,M.Metal,{decor=true}) end
 	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
-	local l=Instance.new("PointLight") l.Range=40 l.Brightness=1.2 l.Color=RGB(200,50,70) l.Shadows=false l.Parent=lamp
+	addLight(lamp,40,1.2,RGB(200,50,70))
+end
+local function gableRoof(m,cf,w,d,baseY,rh,col)
+	local over=2.6
+	local span=d+over*2
+	local half=span*.5
+	local pitch=math.atan2(rh,half)
+	local slopeLen=math.sqrt(rh*rh+half*half)+.6
+	for _,sd in {-1,1} do
+		part(m,"Roof",V(w+over*2,.8,slopeLen),cf*CF(0,baseY+rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
+		part(m,"Eave",V(w+over*2,.55,1.8),cf*CF(0,baseY+.15,sd*(half+.5))*A(-sd*.30,0,0),C.roof,M.Slate,{decor=true})
+		part(m,"Bracket",V(w+over*2,.4,.5),cf*CF(0,baseY-.3,sd*(half-.2)),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Ridge",V(w+over*2+.8,.75,1.2),cf*CF(0,baseY+rh+.25,0),C.stoneDark,M.Slate,{decor=true})
+	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.3,1.5,1.3),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
 end
 local function house(f,h)
 	local y=ground(h.x,h.z)
@@ -191,13 +246,7 @@ local function house(f,h)
 	p("Walls",V(h.w,6,h.d),V(0,4.2,0),C.paper,M.Fabric)
 	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.2,.7),V(sx*h.w*.5,4.3,sz*h.d*.5),C.wood,M.Wood) end end
 	p("Door",V(2.6,4.4,.3),V(0,3.4,-h.d*.5-.1),C.wood,M.Wood,{decor=true})
-	local pitch=.62
-	local half=(h.d+4)*.5/math.cos(pitch)
-	for _,sd in {-1,1} do
-		-- slab tilts down toward its outer edge (rotation about local X; sign verified only by reasoning)
-		part(m,"Roof",V(h.w+4,.9,half),cf*CF(0,8.6,sd*(h.d+4)*.25)*A(sd*pitch,0,0),C.roof,M.Slate)
-	end
-	p("Ridge",V(h.w+4.4,.7,.9),V(0,10.2,0),C.stoneDark,M.Slate,{decor=true})
+	gableRoof(m,cf,h.w,h.d,7.6,2.8)
 end
 local function pillar(f,o)
 	local y=ground(o.x,o.z)
@@ -228,6 +277,7 @@ local function sakura(f,o)
 	for i,off in {V(0,0,0),V(3,-1,1.5),V(-3,-.5,-1.5),V(.5,1.5,-3),V(-1,.8,3)} do
 		part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(10+off.Y)*s,o.z+off.Z*s),i%2==0 and C.sakura or C.sakuraPale,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
 	end
+	return m
 end
 local function bridge(f)
 	local b=L.Bridge
@@ -259,6 +309,8 @@ local function waterfall(f)
 	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=14 e.Lifetime=NumberRange.new(2,3.5)
 	e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(60,60) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,4),NumberSequenceKeypoint.new(1,12)})
 	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.7),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
+	local pool=cyl(m,"PlungePool",.6,16,CF(x+1.5,ground(x+1.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
+	pool.CanQuery=false pool.CanTouch=false
 end
 local function anomaly(f,o)
 	local m=Instance.new("Model") m.Name="Anomaly_"..o.kind m.Parent=f
@@ -305,6 +357,79 @@ local function dummy(f,d)
 	model:AddTag("OF_Dummy") model:AddTag("OF_Target")
 end
 
+local function ricePaddy(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="RicePaddy" m.Parent=f
+	local cf=CF(o.x,y,o.z)*A(0,o.yaw,0)
+	part(m,"Berm",V(o.w+1.2,.8,o.d+1.2),cf*CF(0,.4,0),C.moss,M.Ground)
+	local w=part(m,"Water",V(o.w,.3,o.d),cf*CF(0,.78,0),RGB(70,96,110),M.SmoothPlastic,{decor=true,transparency=.35,noShadow=true})
+	w.CanQuery=false w.CanTouch=false
+	local rows=math.floor(o.d/2.2)
+	for i=1,rows do
+		part(m,"Shoots",V(o.w-1,.9,.5),cf*CF(0,1.2,-o.d*.5+i*2.2-1.1),C.bambooLeaf,M.Grass,{decor=true,noShadow=true})
+	end
+end
+local function pond(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Pond" m.Parent=f
+	cyl(m,"Bed",1.2,o.r*2,CF(o.x,y-.4,o.z),C.stoneDark,M.Mud)
+	local water=cyl(m,"Water",.4,o.r*2-1,CF(o.x,y+.1,o.z),RGB(64,90,108),M.SmoothPlastic,{decor=true,transparency=.3,noShadow=true})
+	water.CanQuery=false water.CanTouch=false
+	for i=1,12 do local a=i/12*6.283 part(m,"Rim",V(2,1,1.6),CF(o.x+math.cos(a)*o.r,y+.3,o.z+math.sin(a)*o.r)*A(0,a,0),C.stone,M.Rock,{decor=true}) end
+	if emitters<PARTICLE_BUDGET then
+		emitters+=1
+		local a=Instance.new("Attachment") a.Parent=water
+		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=5 e.Lifetime=NumberRange.new(3,5)
+		e.Speed=NumberRange.new(.2,.6) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,7)})
+		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.8),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(150,160,190)) e.LightEmission=.05 e.Parent=a
+	end
+end
+local function stoneStairs(f,o)
+	local m=Instance.new("Model") m.Name="StoneStairs" m.Parent=f
+	for i=1,o.steps do
+		local t=(i-.5)/o.steps
+		local y=o.y0+(o.y1-o.y0)*t
+		part(m,"Step",V(10,.7,2.2),CF(o.x,y+.35,o.z+(i-o.steps*.5)*2.0*o.dir),C.stone,M.Slate)
+	end
+end
+local function mapleTree(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Maple" m.Parent=f
+	cyl(m,"Trunk",8*s,1.3*s,CF(o.x,y+4*s,o.z)*A(.04,0,.06),C.trunk,M.Wood)
+	for i,off in {V(0,0,0),V(2.6,-.6,1.2),V(-2.6,-.3,-1.2),V(.4,1.2,-2.4)} do
+		part(m,"Canopy",V(6.5*s,3.8*s,6.5*s),CF(o.x+off.X*s,y+(9+off.Y)*s,o.z+off.Z*s),i%2==0 and C.maple or C.crimson,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+	end
+	return m
+end
+local function forestTree(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Forest_"..o.kind m.Parent=f
+	if o.kind=="pine" then
+		cyl(m,"Trunk",12*s,1.1*s,CF(o.x,y+6*s,o.z),C.trunk,M.Wood)
+		for i=1,3 do
+			local r=(4.5-i*1.1)*s
+			part(m,"Tier",V(r*2,3*s,r*2),CF(o.x,y+(7+i*2.6)*s,o.z),C.pine,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+		end
+	else
+		local col=if o.kind=="maple" then C.maple else C.leaf
+		cyl(m,"Trunk",9*s,1.3*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.07),C.trunk,M.Wood)
+		for i,off in {V(0,0,0),V(2.8,-.5,1.4),V(-2.8,-.4,-1.4),V(.5,1.3,-2.6)} do
+			part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(9.5+off.Y)*s,o.z+off.Z*s),col,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+		end
+	end
+	return m
+end
+local function well(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Well" m.Parent=f
+	cyl(m,"Ring",2,4,CF(o.x,y+1,o.z),C.stone,M.Slate)
+	cyl(m,"Water",.2,3,CF(o.x,y+1.6,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
+	for _,sd in {-1,1} do part(m,"Post",V(.5,4,.5),CF(o.x+sd*1.8,y+3,o.z),C.wood,M.Wood) end
+	part(m,"Beam",V(4.4,.5,.6),CF(o.x,y+5,o.z),C.wood,M.Wood)
+	gableRoof(m,CF(o.x,y+5,o.z),4.4,3,0,1.4)
+end
 function B.sanctuaryZone(f,W)
 	local s=W.sanctuary
 	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
@@ -339,11 +464,17 @@ function B.build(log)
 	for _,o in W.lanterns do lantern(fLight,o) end
 	local n={n=0}
 	for _,o in W.bamboo do bamboo(fVeg,o,n) yield(1,60,c) end
-	for _,o in W.sakura do sakura(fVeg,o) yield(1,10,c) end
+	for _,o in W.sakura do local sm=sakura(fVeg,o) if vegN%2==0 and sm then petals(sm:FindFirstChild("Canopy"),C.sakuraPale,3) end vegN+=1 yield(1,10,c) end
 	for _,r in W.rocks do
 		local y=ground(r.x,r.z)
 		part(fVeg,"Rock",V(r.s*1.6,r.s,r.s*1.3),CF(r.x,y+r.s*.35,r.z)*A(.1,r.yaw,.12),C.stone,M.Rock)
 	end
+	for _,o in W.paddies or {} do ricePaddy(fStruct,o) end
+	if W.pond then pond(fVeg,W.pond) end
+	for _,o in W.stairs or {} do stoneStairs(fStruct,o) end
+	if W.well then well(fStruct,W.well) end
+	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
+	for _,o in W.forest or {} do forestTree(fVeg,o) yield(1,40,c) end
 	for _,o in W.props do prop(fStruct,o) end
 	for _,o in W.anomalies do anomaly(fStruct,o) end
 	B.sanctuaryZone(fStruct,W)
