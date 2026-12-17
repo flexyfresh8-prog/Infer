@@ -196,6 +196,20 @@ local function gableRoof(m,cf,w,d,baseY,rh,col)
 	part(m,"Ridge",V(W+.8,.8,1.3),cf*CF(0,baseY+rh+.3,0),C.stoneDark,M.Slate,{decor=true})
 	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.4,1.6,1.4),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
 end
+local function hipRoof(m,cf,w,rh,col)
+	-- four pitched faces + upturned corners for square pagoda tiers
+	local over=2.2
+	local half=w*.5+over
+	local pitch=math.atan2(rh,half)
+	local len=math.sqrt(rh*rh+half*half)+.4
+	for _,sd in {-1,1} do
+		part(m,"HipZ",V(w+over*2,.7,len),cf*CF(0,rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
+		part(m,"HipX",V(len,.7,w+over*2),cf*CF(sd*half*.5,rh*.5,0)*A(0,0,-sd*pitch),col or C.roof,M.Slate)
+	end
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		part(m,"Horn",V(1.3,.6,1.3),cf*CF(sx*half,rh*.15,sz*half)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
+	end end
+end
 local function shrine(f,o,sanct)
 	local x,z=o.x,o.z
 	local y=ground(x,z)
@@ -230,11 +244,7 @@ local function pagoda(f,o)
 	for t=1,4 do
 		local h=7
 		part(m,"Tier"..t,V(w,h,w),CF(o.x,base+h*.5,o.z),t%2==0 and C.wood or C.verm,M.WoodPlanks)
-		part(m,"Roof"..t,V(w+7,.9,w+7),CF(o.x,base+h+.45,o.z),C.roof,M.Slate)
-		part(m,"RoofUp"..t,V(w+3,.8,w+3),CF(o.x,base+h+1.2,o.z),C.stoneDark,M.Slate,{decor=true})
-		for _,sx in {-1,1} do for _,sz in {-1,1} do
-			part(m,"Horn",V(1.4,.7,1.4),CF(o.x+sx*(w+7)*.5,base+h+1,o.z+sz*(w+7)*.5)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
-		end end
+		hipRoof(m,CF(o.x,base+h,o.z),w+2,2.6)
 		base+=h+1.6 w-=3
 	end
 	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
