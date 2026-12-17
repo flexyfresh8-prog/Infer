@@ -33,6 +33,7 @@ local DefaultBindings = {
 	Block = Keys.G,
 	Parry = Keys.V,
 	Sheathe = Keys.B,
+	Chiburi = Keys.H,       -- standalone blood-flick flourish (rework v2)
 	Cursor = Keys.LeftAlt,
 }
 

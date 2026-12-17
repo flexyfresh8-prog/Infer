@@ -289,13 +289,29 @@ local function steer(s,i)
 	if requested==0 and s.buffer>0 then
 		if s.clock<=s.bufferUntil then requested=s.buffer else s.buffer=0 end
 	end
-	local drawId,sheathId=Motion.AttackIds.Draw,Motion.AttackIds.Sheathe
-	if requested==sheathId then
+	local A=Motion.AttackIds
+	local drawVariants={[A.Draw]=true,[A.DrawQuick]=true,[A.DrawCombat]=true,[A.DrawSlow]=true}
+	local sheathVariants={[A.Sheathe]=true,[A.SheatheSlow]=true,[A.SheathePostCombat]=true}
+	local function pickDraw()
+		if i.sprint==true then return A.DrawQuick end
+		if s.counterUntil>s.clock then return A.DrawCombat end
+		return A.Draw
+	end
+	if requested==A.Chiburi then
 		if not s.weaponDrawn then requested=0 end
-	elseif requested==drawId then
-		if s.weaponDrawn then requested=0 end
+	elseif sheathVariants[requested] then
+		if not s.weaponDrawn then requested=0
+		elseif requested==A.Sheathe then
+			local last=s.lastAttackId
+			local recentCombat=last>0 and not drawVariants[last] and not sheathVariants[last] and last~=A.Chiburi
+				and last~=A.Recover and (s.clock-s.attackStart)*h<4
+			if recentCombat then requested=A.SheathePostCombat end
+		end
+	elseif drawVariants[requested] then
+		if s.weaponDrawn then requested=0
+		elseif requested==A.Draw then requested=pickDraw() end
 	elseif requested>0 and not s.weaponDrawn then
-		requested=drawId
+		requested=pickDraw()
 	end
 	if requested>0 and requested<=S.AttackCount and not locked then
 		local mv=i.move or Z
@@ -374,6 +390,17 @@ function S.step(s,i,world)
 	s.impulse=Z
 	move(s,i,world)
 	steer(s,i)
+	-- Authored get-up: a finished Knockdown chains into Recovery (deterministic; server + prediction).
+	do
+		local rn=reactionOf(s)
+		if not rn and s.reactId>0 and s.reactStart>=0 then
+			local pname=Reactions.Order[s.reactId]
+			local pd=pname and Reactions.Defs[pname]
+			if pd and pd.chain and (s.clock-s.reactStart)*h>=pd.dur then
+				S.react(s,pd.chain,s.reactDirX,s.reactDirZ,.6,s.reactSide)
+			end
+		end
+	end
 	s.carry+=(D.ease((planar(s.vel).Magnitude-3)/21)-s.carry)*.17
 	S.geometry(s)
 	if s.unembed then s.oldBase=s.base s.oldTip=s.tip center=s.center end

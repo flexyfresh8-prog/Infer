@@ -86,8 +86,10 @@ function C.predict(a,R,dt)
 			a.outgoing=i
 		end
 		local priorAttackStart=s.attackStart
+		local priorReactStart=s.reactStart
 		S.step(s,i,a.params)
 		if s.attackStart~=priorAttackStart and s.attackId>0 then syncAttack(a,s,workspace:GetServerTimeNow()) end
+		if s.reactStart~=priorReactStart then syncReaction(a,s,workspace:GetServerTimeNow()) end
 		table.insert(a.queue,{seq=a.seq,input=i})
 		if #a.queue>T.History then table.remove(a.queue,1) end
 	end
