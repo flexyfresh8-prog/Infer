@@ -13,7 +13,7 @@ R.IntentBase=base
 for i,name in {"Light","Strong"} do R.Intents[i]=name R.IntentIds[name]=base+i end
 R.IntentCount=#R.Intents
 
-R.BufferLead=.16        -- seconds before a window opens during which input is remembered
+R.BufferLead=.10        -- seconds before a window opens during which input is remembered (v2: real dead-zone)
 R.BufferHold=.40        -- hard cap a remembered input stays alive
 R.DashCancelFrom=.0     -- per-route override below
 R.MinRepeat=.10         -- global minimum spacing between two route starts
