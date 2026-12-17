@@ -32,3 +32,11 @@ and VFX appearance remain subject to Studio review.
 - Layout.generate(): validate errors = 0. Content counts: forest 150, maples 24, paddies 4, bamboo 240,
   sakura 39, torii 7, houses 7, lanterns 30, stairs 1, pond + well present. Rim height 118.7.
 - NOT done: Roblox Studio render/screenshot inspection (no runtime). Visual quality is unverified.
+
+
+## Map v4 QA (real headless execution)
+- world_tests 5/5, combat_tests 22/22, vfx_tests 6/6, expansion_tests 11/11 = 44/44.
+- Builder.luau syntax OK (Luau load); Layout.generate() validate errors 0; heights bounded (rim 123).
+- Fixed v3 double post-FX conflict (server OF_CC/OF_Bloom/OF_DOF removed; client Atmosphere owns post).
+- New content verified present: groundcover 180, logs 14, stoneClusters 3, regions function, curved roofs, hip roofs.
+- NOT done: Studio render/screenshot inspection (no runtime). Visual quality unverified.

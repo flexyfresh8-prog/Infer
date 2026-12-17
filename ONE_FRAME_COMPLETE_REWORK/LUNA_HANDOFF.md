@@ -157,3 +157,12 @@ Plunge uses the new "Plunge" slash profile + a heavy ground event. No Director c
 - New zone "Paddies" flattens rice plots; pond pad flattens the pond disc. Both keep validate green.
 - Next (Studio): visual pass on roofs/eaves, terrain transitions, lighting balance, particle density;
   consider a night sky; tune forest density and mountain silhouettes from gameplay cameras.
+
+
+## MAP v4 (advanced reconstruction) — for Luna
+- Builder.lighting no longer creates OF_CC/OF_Bloom/OF_DOF (client World/Atmosphere owns post). Keep it that way.
+- New Layout API: L.region(x,z), L.Params{Forest,GroundCover,Logs}; new W fields groundcover/logs/stoneClusters.
+- New Builder helpers: gableRoof (curved 2-segment), hipRoof (pagoda), groundcover/fallenLog/stoneCluster builders;
+  B.reset() tears down OF_World + Terrain + attribute for regeneration.
+- Terrain: plateaus + cliff bands in natural(); columnMaterial uses moisture()/banks/scree; water props set in B.terrain.
+- Next (Studio): verify curved-roof continuity + cliff banding + material transitions + water; tune region density.

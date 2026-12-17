@@ -68,1628 +68,6 @@ local RaycastParams={new=function() return {} end}
 
 return {
 __shim={Vector3=Vector3,CFrame=CFrame},
-["ServerStorage/CombatServer"]=function(script,require)
--- ONE FRAME | Server-authoritative combat resolution for authored routes.
--- Called once per fixed tick from Match.server.luau after every Simulation.step.
--- Clients never report hits: they only send sanitized Intent packets (Protocol.sanitize).
--- This module:
---   * validates route + hit window timing from the SERVER's own simulation state
---   * sweeps the blade segment (3 sub-samples per tick) against victim capsules
---   * resolves parry / guard / hit, applies damage and authored reactions
---   * broadcasts one compact Strike event to nearby clients for VFX / camera
-local storage=game:GetService("ReplicatedStorage").OneFrame
-local Tags=game:GetService("CollectionService")
-local Players=game:GetService("Players")
-local S=require(storage.Simulation)
-local T=require(storage.Tuning)
-local D=require(storage.Dynamics)
-local Routes=require(storage.Route.Routes)
-local Rx=require(storage.Route.Reactions)
-local Motion=require(storage.Motion)
-
-local C={}
-C.Kind={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
-local V=Vector3.new
-local VIEW=185
-local BROAD=10
-local capsuleTop,capsuleBottom,capsuleRadius=1.1,-2.1,.95
-
-local strike -- RemoteEvent
-local targets={}   -- non-player hittable models: model -> {h=Humanoid,root=Part,react=nil,...}
-local sanctuaries={}
-local props={}     -- destructible BaseParts tagged OF_Destructible: part -> {hp,max,solid,transparency,restore}
-local PROP_RESPAWN=28
-
-function C.init(remote)
-	strike=remote
-	local function addTarget(m)
-		local h=m:FindFirstChildOfClass("Humanoid")
-		local r=m:FindFirstChild("HumanoidRootPart")
-		if h and r then targets[m]={model=m,h=h,root=r,home=r.CFrame,max=h.MaxHealth,s=S.new(r.Position,select(2,r.CFrame:ToOrientation())),regen=0} end
-	end
-	for _,m in Tags:GetTagged("OF_Target") do addTarget(m) end
-	Tags:GetInstanceAddedSignal("OF_Target"):Connect(addTarget)
-	Tags:GetInstanceRemovedSignal("OF_Target"):Connect(function(m) targets[m]=nil end)
-	local function addProp(p)
-		if p:IsA("BasePart") then
-			local hp=p:GetAttribute("Hp") or 2
-			props[p]={hp=hp,max=hp,solid=p.CanCollide,trans=p.Transparency,restore=0}
-		end
-	end
-	for _,p in Tags:GetTagged("OF_Destructible") do addProp(p) end
-	Tags:GetInstanceAddedSignal("OF_Destructible"):Connect(addProp)
-	Tags:GetInstanceRemovedSignal("OF_Destructible"):Connect(function(p) props[p]=nil end)
-	local function addSanct(p) if p:IsA("BasePart") then sanctuaries[p]=true end end
-	for _,p in Tags:GetTagged("OF_Sanctuary") do addSanct(p) end
-	Tags:GetInstanceAddedSignal("OF_Sanctuary"):Connect(addSanct)
-	Tags:GetInstanceRemovedSignal("OF_Sanctuary"):Connect(function(p) sanctuaries[p]=nil end)
-end
-
--- Sanctuary = any part tagged OF_Sanctuary whose box contains the point. No combat inside.
-local function inSanctuary(pos)
-	for p in sanctuaries do
-		if p.Parent then
-			local l=p.CFrame:PointToObjectSpace(pos)
-			local h=p.Size*.5
-			if math.abs(l.X)<=h.X and math.abs(l.Y)<=h.Y+6 and math.abs(l.Z)<=h.Z then return true end
-		end
-	end
-	return false
-end
-C.inSanctuary=inSanctuary
-
-local function broadcast(kind,at,attacker,victim,reaction,route,power)
-	if not strike then return end
-	local rid=if reaction then Rx.Ids[reaction] or 0 else 0
-	local routeId=Motion.AttackIds[route] or 0
-	for _,p in Players:GetPlayers() do
-		local c=p.Character
-		local root=c and c:FindFirstChild("HumanoidRootPart")
-		if root and (root.Position-at).Magnitude<VIEW then
-			strike:FireClient(p,kind,attacker,victim,rid,at,routeId,power or 1)
-		end
-	end
-end
-C.broadcast=broadcast
-
-local function bladeSamples(s)
-	local out={}
-	for _,f in {0,.5,1} do
-		out[#out+1]={s.oldBase:Lerp(s.base,f),s.oldTip:Lerp(s.tip,f)}
-	end
-	return out
-end
-
-local function victimFrame(vs)
-	local look=V(-math.sin(vs.yaw),0,-math.cos(vs.yaw))
-	return look
-end
-
-local function resolveVictim(att,vic,route,rname,point)
-	local as,vs=att.s,vic.s
-	if S.invulnerable(vs) then return end
-	local push=V(vs.pos.X-as.pos.X,0,vs.pos.Z-as.pos.Z)
-	if push.Magnitude<.05 then push=V(0,0,-1) end
-	push=push.Unit
-	local look=victimFrame(vs)
-	local toAtt=-push
-	local angle=math.deg(math.acos(math.clamp(look:Dot(toAtt),-1,1)))
-	local side=if look:Cross(toAtt).Y>=0 then 1 else -1
-	local vname,vt=S.routeOf(vs)
-	local vroute=vname and Routes.Routes[vname]
-	local at=point
-	-- Parry: precise window, frontal only.
-	if vroute and angle<100 and Routes.parryActive(vname,vt+1/T.Hz) then
-		S.openCounter(vs)
-		S.react(as,"Parried",-push.X,-push.Z,1,1)
-		vs.poise=0
-		broadcast(C.Kind.Parry,at,att.model,vic.model,"Parried",rname,1)
-		return "parry"
-	end
-	local guarding=vroute~=nil and Routes.guarding(vname,vt) and angle<100
-	local damage=route.damage or 0
-	local poiseDamage=route.poise or 0
-	local ctx={angle=angle,side=side,guarding=guarding,airborne=not vs.ground}
-	if guarding then
-		poiseDamage*=.8 damage*=.12
-	end
-	local poise,broken=Rx.poise(vs.poise,poiseDamage,100)
-	vs.poise=poise vs.lastHitClock=vs.clock
-	ctx.poiseBroken=broken
-	local reaction=Rx.select(route.reaction or "Light",ctx)
-	local def=Rx.Defs[reaction]
-	S.react(vs,reaction,push.X,push.Z,1,side)
-	if guarding and reaction~="GuardBreak" then
-		-- Guard stays up: the reaction pushes but must not cancel the guard pose.
-	end
-	if damage>0 and vic.h.Health>0 then vic.h:TakeDamage(damage) end
-	local kind=if reaction=="GuardBreak" then C.Kind.GuardBreak elseif guarding then C.Kind.Guard else C.Kind.Hit
-	broadcast(kind,at,att.model,vic.model,reaction,rname,def.power)
-	if vic.h.Health<=0 then broadcast(C.Kind.Death,at,att.model,vic.model,reaction,rname,1) end
-	-- Attacker feel: tiny hit-stop is cosmetic and sent to clients as def.hitstop; sim never pauses.
-	return "hit"
-end
-
--- Player vs player / dummy resolution for one attacker.
-local function attackerStep(att,list)
-	local s=att.s
-	local name,elapsed=S.routeOf(s)
-	if not name then att.hitStart=nil return end
-	local route=Routes.Routes[name]
-	if not route or not route.hit then return end
-	local active,box=Routes.hitActive(name,elapsed)
-	if not active then return end
-	if att.hitStart~=s.attackStart then att.hitStart=s.attackStart att.hitSet={} end
-	if att.h.Health<=0 or inSanctuary(s.pos) then return end
-	local samples=bladeSamples(s)
-	local function tryTarget(key,vic)
-		if att.hitSet[key] or vic.h.Health<=0 then return end
-		local vs=vic.s
-		if (vs.pos-s.pos).Magnitude>BROAD+box.reach*T.Length then return end
-		if inSanctuary(vs.pos) then return end
-		local a=vs.pos+V(0,capsuleBottom,0)
-		local b=vs.pos+V(0,capsuleTop,0)
-		local best,bestPoint
-		for _,seg in samples do
-			local base,tip=seg[1],seg[2]
-			if box.reach~=1 then tip=base+(tip-base)*box.reach end
-			local mid,dist=D.closest(base,tip,a,b)
-			if not best or dist<best then best=dist bestPoint=mid end
-		end
-		if best and best<=capsuleRadius+box.radius then
-			att.hitSet[key]=true
-			resolveVictim(att,vic,route,name,bestPoint)
-		end
-	end
-	for _,other in list do
-		if other~=att then tryTarget(other.player,other) end
-	end
-	for m,t in targets do
-		tryTarget(m,t)
-	end
-	-- destructible props: closest approach of any blade sample to the prop's centre
-	local heavy=route.class=="heavy" or route.class=="finisher"
-	for p,st in props do
-		if st.hp>0 and p.Parent and not att.hitSet[p] and (p.Position-s.pos).Magnitude<BROAD+box.reach*T.Length+p.Size.Magnitude then
-			local reach=p.Size.Magnitude*.5
-			for _,seg in samples do
-				local _,dist=D.closest(seg[1],seg[2],p.Position,p.Position)
-				if dist<=reach*.8+.5 then
-					att.hitSet[p]=true
-					st.hp-=if heavy then 2 else 1
-					if st.hp<=0 then
-						p.Transparency=1 p.CanCollide=false p.CanQuery=false
-						st.restore=os.clock()+PROP_RESPAWN
-						broadcast(C.Kind.Prop,p.Position,att.model,att.model,nil,name,math.clamp(reach/1.5,.5,2))
-					else
-						broadcast(C.Kind.Hit,p.Position,att.model,att.model,"LightHit",name,.6)
-					end
-					break
-				end
-			end
-		end
-	end
-end
-
-local function propUpkeep()
-	local t=os.clock()
-	for p,st in props do
-		if st.hp<=0 and t>=st.restore and p.Parent then
-			st.hp=st.max p.Transparency=st.trans p.CanCollide=st.solid p.CanQuery=true
-		end
-	end
-end
-local function targetUpkeep(dt,now)
-	propUpkeep()
-	for m,t in targets do
-		if not m.Parent then targets[m]=nil continue end
-		local s=t.s
-		-- Dummies are anchored fixtures: they run the same reaction sampler to move, then return home.
-		if S.reactionOf(s) then
-			s.clock+=1
-			local react,rt,def=S.reactionOf(s)
-			if react then
-				local speed,yaw=Rx.sample(react,rt+1/T.Hz*.5,1/T.Hz,s.reactPower,s.reactSide)
-				s.pos+=V(s.reactDirX,0,s.reactDirZ)*speed/T.Hz
-				s.yaw+=yaw/T.Hz
-				t.root.CFrame=CFrame.new(s.pos)*CFrame.Angles(0,s.yaw,0)
-			end
-			t.regen=now+3
-		else
-			s.clock+=1
-			if t.regen>0 and now>t.regen then
-				t.root.CFrame=t.home t.h.Health=t.max t.regen=0
-				local _,yaw=t.home:ToOrientation()
-				s.pos=t.home.Position s.yaw=yaw s.poise=0 s.invulnUntil=0
-			end
-		end
-	end
-end
-
--- Entry point: list = Match.server.luau record list (each has .s, .player, .model, .h)
-function C.step(list,now)
-	for _,att in list do
-		if att.h.Health>0 then attackerStep(att,list) end
-	end
-	targetUpkeep(1/T.Hz,now)
-end
-return C
-
-end,
-["ServerStorage/ContactChecks"]=function(script,require)
--- Contact and protocol regression checks. Each group is isolated and reports
--- its own failure instead of stopping the remaining checks.
-local V = Vector3.new
-
-return function(S, P, C)
-	local results = {}
-	local function group(name, run)
-		local ok, err = pcall(run)
-		table.insert(results, { name = name, ok = ok, error = if ok then nil else tostring(err) })
-	end
-	local function intent(fields)
-		local i = { move=V(0,0,0), yaw=0, attack=0, up=0,
-			step=false, jump=false, sprint=false, fly=false }
-		for k, v in fields or {} do i[k] = v end
-		return i
-	end
-	local function rec(now)
-		return { seq=0, stamp=now-.1, recv=now, budget=12, input=intent() }
-	end
-	local function accept(Pmod, r, now, seq, stamp, i)
-		return Pmod.accept(r, now, seq, stamp, i)
-	end
-
-	group("sweep high speed crossing", function()
-		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05)
-		assert(hit ~= nil, "crossing sweep missed blades")
-		assert(hit.time >= 0 and hit.time <= 1, "hit time outside frame")
-		assert(typeof(hit.point) == "Vector3" and typeof(hit.normal) == "Vector3", "missing contact geometry")
-		assert(math.abs(hit.normal.Magnitude-1) < 1e-4, "contact normal is not unit length")
-	end)
-
-	group("sweep start overlap", function()
-		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,-1,0),V(0,1,0),V(0,-1,0),V(0,1,0),.1)
-		assert(hit ~= nil and hit.time >= 0 and hit.time <= 1, "initial overlap not reported")
-	end)
-
-	group("sweep separated gap", function()
-		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,2,-3),V(0,2,3),V(0,2,-3),V(0,2,3),.1)
-		assert(hit == nil, "separated blades reported contact")
-	end)
-
-	group("sweep parallel and degenerate inputs", function()
-		local parallel = C.sweep(V(0,0,0),V(2,0,0),V(0,0,0),V(2,0,0),
-			V(0,.2,0),V(2,.2,0),V(0,.2,0),V(2,.2,0),.1)
-		assert(parallel == nil, "parallel separated blades reported contact")
-		local point = C.sweep(V(0,0,0),V(0,0,0),V(0,0,0),V(0,0,0),
-			V(0,1,-2),V(0,1,-2),V(0,-1,2),V(0,-1,2),.05)
-		assert(point == nil or (point.time >= 0 and point.time <= 1), "degenerate result has invalid time")
-	end)
-
-	group("sweep repeated input stability", function()
-		local args = { V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05 }
-		local a = C.sweep(table.unpack(args))
-		local b = C.sweep(table.unpack(args))
-		assert((a == nil) == (b == nil), "repeated result presence differed")
-		if a then
-			assert(math.abs(a.time-b.time) < 1e-6, "repeated hit time differed")
-			assert((a.point-b.point).Magnitude < 1e-5, "repeated contact point differed")
-			assert((a.normal-b.normal).Magnitude < 1e-5, "repeated normal differed")
-		end
-	end)
-
-	group("protocol rejects stale, future, NaN and malformed packets", function()
-		local now, valid = 10, intent()
-		local cases = {
-			{ seq=1, stamp=now-1, input=valid },
-			{ seq=1, stamp=now+.2, input=valid },
-			{ seq=0/0, stamp=now, input=valid },
-			{ seq=1, stamp=now, input={ move=V(0,0,0), aim=V(0,0,0), yaw=0,
-				attack=0, up=0, step=false, jump=false, sprint=false,
-				fly=false, aim=V(1,0,0), active=4, pos=V(1e6,1e6,1e6), vitality=0, impulse=V(1e6,0,0) } },
-		}
-		for _, c in cases do
-			local r = rec(now)
-			assert(accept(P,r,now,c.seq,c.stamp,c.input) == nil, "malicious packet accepted")
-		end
-	end)
-
-	group("protocol rejects replay and duplicate sequence", function()
-		local now, r, i = 10, rec(10), intent()
-		assert(accept(P,r,now,1,now,i) == true, "valid packet rejected")
-		assert(accept(P,r,now,1,now,i) == nil, "duplicate sequence accepted")
-		assert(accept(P,r,now,1,now-.01,i) == nil, "replayed sequence accepted")
-	end)
-
-	group("protocol token budget rate limit", function()
-		local now, r, i = 10, rec(10), intent()
-		local accepted = 0
-		for seq=1,20 do if accept(P,r,now,seq,now,i) then accepted += 1 end end
-		assert(accepted == 12, "initial token budget did not limit burst")
-		assert(accept(P,r,now+.1,21,now+.1,i) == true, "reasonable refill did not permit input")
-	end)
-
-	group("preset swing preserves bounded blade momentum", function()
-		local s=S.new(V(0,3,0),0)
-		S.step(s,intent({attack=S.AttackIds.Draw}),nil)
-		for _=1,8 do S.step(s,intent(),nil) end
-		local before=s.omega
-		assert(before.Magnitude>0 and s.lastAttackId==S.AttackIds.Draw, "preset did not accelerate the blade")
-		for _=1,8 do S.step(s,intent(),nil) end
-		assert(s.omega.Magnitude>0 and s.omega.Magnitude<=S.MaxOmega+1e-5, "blade momentum was lost or unbounded")
-	end)
-
-	group("protocol pack and unpack roundtrip", function()
-		local s = S.new(V(2,4,-3),.4)
-		for _=1,20 do S.step(s,intent({attack=1}),nil) end
-		local copy = P.unpack(P.pack(s))
-		assert((copy.pos-s.pos).Magnitude < .01, "position roundtrip changed")
-		assert((copy.vel-s.vel).Magnitude < .01, "velocity roundtrip changed")
-		assert((copy.omega-s.omega).Magnitude < .01, "omega roundtrip changed")
-		assert((copy.aim-s.aim).Magnitude < .01 and (copy.swingFrom-s.swingFrom).Magnitude < .01, "aim path roundtrip changed")
-		assert(copy.attackId==s.attackId and copy.lastAttackId==s.lastAttackId and copy.attackStart==s.attackStart, "preset state changed")
-		assert(copy.active==1 and copy.flight==s.flight and copy.weaponDrawn==s.weaponDrawn, "owner or equipment state changed")
-	end)
-
-	group("persistent contact remains inert at rest",function()
-		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
-		local previous
-		for j=1,180 do
-			local hit=C.check(a,b,previous)
-			assert(hit and hit.age==j and hit.new==(j==1) and hit.impulse.Magnitude==0)
-			previous=hit
-		end
-	end)
-	group("opposed contact transfers bounded momentum",function()
-		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
-		a.oldBase-=Vector3.zAxis a.oldTip-=Vector3.zAxis
-		local c=C.check(a,b,nil)
-		assert(c and c.impulse.Magnitude>.01)
-		C.respond(a,c.point,c.impulse) C.respond(b,c.point,-c.impulse)
-		assert((a.vel+b.vel).Magnitude<.001 and a.omega.Magnitude<=14)
-	end)
-	group("consume exact input order once per tick",function()
-		local r=rec(4) r.pending={} r.applied=0
-		local first=intent({jump=true,up=1})
-		assert(P.enqueue(r,4,2,4,intent({sprint=true}),first))
-		assert(r.applied==0)
-		local a=P.consume(r,4)
-		assert(a.jump and a.up==0 and r.applied==1)
-		local b=P.consume(r,4.02)
-		assert(not b.jump and b.sprint and r.applied==2)
-		assert(not P.enqueue(r,4.03,3,4.03,intent(),first))
-		assert(P.consume(r,4.04).sprint and r.applied==2)
-	end)
-	group("crossing blades cannot rebound twice on separation",function()
-		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
-		a.base=V(-1,0,.15) a.tip=V(1,0,.15)
-		a.oldBase=V(-1,0,-.32) a.oldTip=V(1,0,-.32)
-		b.base=V(0,-1,0) b.tip=V(0,1,0) b.oldBase=b.base b.oldTip=b.tip
-		local first=C.check(a,b,nil)
-		assert(first and first.new and first.impulse.Magnitude>.01)
-		a.oldBase=a.base a.oldTip=a.tip
-		a.base+=V(0,0,.31) a.tip+=V(0,0,.31)
-		local after=C.check(a,b,first)
-		assert(not after or after.impulse.Magnitude==0)
-	end)
-	return results
-end
-end,
-["ServerStorage/MotionChecks"]=function(script,require)
--- Offline fixed-dt replay against the same pose modules and world plane used by the lab.
-return function(root)
-	local Rig,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
-	local stats={}
-	for _,hz in {30,60,120} do
-		local dt=1/hz
-		local storage=Instance.new("Folder")
-		local model=game.ServerStorage.OF_LabRig:Clone()
-		model.Parent=storage
-		local rig=Rig.new(model)
-		local s=S.new(Vector3.new(12,3,12),0)
-		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
-		L.init(a)
-		local slip,support,rate,ms,dist,maxGap=0,0,0,0,0,0
-		local function advance(i)
-			local intent={move=Vector3.zero,yaw=0}
-			if i>=60 and i<135 then intent.move=-Vector3.zAxis end
-			if i>=135 and i<210 then intent.move=-Vector3.zAxis intent.sprint=true end
-			if i>=240 and i<291 then intent.yaw=1.38 end
-			if i==300 then intent.step=true intent.move=Vector3.xAxis end
-			if i==360 then intent.jump=true end
-			if i==420 or i==540 then intent.attack=S.AttackIds.Cross end
-			local prior=s.attackStart
-			S.step(s,intent,nil)
-			if s.attackStart~=prior and s.attackId>0 then M.start(a.state,S.AttackOrder[s.attackId],i/60,{force=true}) end
-		end
-		local tick=0
-		local start=os.clock()
-		for f=1,hz*10 do
-			local t=f*dt
-			while tick<math.floor(t*60+.001) do tick+=1 advance(tick) end
-			a.frame=S.root(s)+s.vel*(t-tick/60)
-			L.update(a,dt,t)
-			slip=math.max(slip,a.drift)
-			rate=math.max(rate,a.rig.peakRate)
-			if a.planted>0 then support+=1 end
-			local gap=(a.rig.goals.R*Vector3.new(0,-.335*a.rig.j.R.Part1.Size.Y,0)-s.grip-(a.frame.Position-s.pos)).Magnitude
-			maxGap=math.max(maxGap,gap)
-			assert(a.com.Magnitude<200 and a.pelvis.Magnitude<200)
-		end
-		ms=(os.clock()-start)*1000/(hz*10)
-		table.insert(stats,{hz=hz,meanMs=ms,slip=slip,angular=rate,lockFrames=support,stepCount=a.stepCount,corrections=a.corrected,maxGripGap=maxGap,finish=s.pos})
-		rig:destroy() storage:Destroy()
-	end
-	return stats
-end
-end,
-["ServerStorage/OneFrameGuide"]=function(script,require)
--- Studio reference. This module has no gameplay effects.
-return [==[
-# ONE FRAME · R6 laboratory
-
-Play in the existing Studio session. All movement and review are designed for the native StarterCharacter. Use a single local client for inspection. This place is a development build.
-
-## Desktop controls
-
-| Input | Action |
-| --- | --- |
-| Mouse | Orbit manually |
-| WASD and Shift | Travel and sprint |
-| Left mouse | Draw if sheathed; cross swing if drawn |
-| 1, 2, 3, 4 | Reverse, overhead, rising, diagonal swings |
-| E, R, Z, X, C | Thrust, heavy, lunge, turning, aerial swings |
-| G, V | Block pose, parry pose |
-| B | Sheathe sword |
-| Mouse wheel | Zoom |
-| Q | Directional Flash Step or aerial Sky Step when burst allows |
-| Space | Jump or ascend in flight |
-| F and left Control | Toggle flight and descend |
-| Left Alt | Release or recapture the pointer |
-| F4 | Open or close previews, tuning and diagnostics |
-
-The temporary test sword uses a configurable two-handed grip. Buttons select authored swing poses; the server simulates the blade along each preset trajectory with bounded torque. There is no direct limb steering, target lock or automatic defensive interception. Transfers, unarmed damage and elimination remain unfinished.
-
-## Review
-
-The Anchor on the center circle holds a stationary blade. Use the preset keys to review authored trajectories and physical contact. Inspect → Velocity and balance shows body direction, support normals, motion vectors and transient contact vectors. Inspect → Tip path plots recent samples. The HUD shows the current swing, burst, exertion, projected leg drift, estimated frame rate and local script time.
-
-Heavy and the other named actions are Studio-only visual studies. They cannot report hits to the server. The test sword and connected fabric rig exist in Play only. Effects start disabled. No gear template is needed.
-
-See docs/CURRENT_STATE.md for remaining work and docs/TEST_MATRIX.md for reproducible tests. The offline viewer in ONE FRAME - R6 Review/index.html includes stationary angles, adjustable playback speed, frame stepping and note export. The six short main videos each show normal and half-speed playback.
-]==]
-end,
-["ServerStorage/OneFrameLab"]=function(script,require)
--- Private Studio fixture. Built only on Play, completely absent in released servers.
-local Lab={}
-local CF,A,V,RGB=CFrame.new,CFrame.Angles,Vector3.new,Color3.fromRGB
-local deck,ink,teal,amber,white=RGB(39,53,64),RGB(24,35,46),RGB(71,195,181),RGB(237,142,71),RGB(200,213,207)
-function Lab.start()
-	local map=Instance.new("Model")
-	map.Name="ONE FRAME  |  R6 Studio Lab"
-	map.Parent=workspace
-	local function box(name,cf,size,color,solid,mat)
-		local p=Instance.new("Part")
-		p.Name=name p.Size=size p.Anchored=true p.CFrame=cf
-		p.Color=color p.Material=mat or Enum.Material.SmoothPlastic
-		p.CanCollide=solid==true p.CanQuery=solid==true p.CanTouch=false
-		p.CastShadow=solid==true p.Parent=map
-		return p
-	end
-	local function strip(x,z,w,d,color)
-		return box("Inlay",CF(x,1.018,z),V(w,.025,d),color)
-	end
-	local function mark(x,z,w,d,text,color)
-		local p=box("Mark",CF(x,1.047,z)*A(0,math.pi*.5,0),V(d,.016,w),deck)
-		local s=Instance.new("SurfaceGui")
-		s.Face=Enum.NormalId.Top s.SizingMode=Enum.SurfaceGuiSizingMode.PixelsPerStud
-		s.PixelsPerStud=36 s.Parent=p
-		local l=Instance.new("TextLabel")
-		l.Rotation=180 l.BackgroundTransparency=1 l.Size=UDim2.fromScale(1,1)
-		l.Font=Enum.Font.GothamBold l.TextScaled=true l.Text=text l.TextColor3=color
-		l.Parent=s
-	end
-	local function circle(x,z,r,col)
-		local count=40
-		for i=1,count do
-			local cf=CF(x,1.027,z)*A(0,math.pi*2*i/count,0)*CF(0,0,r)
-			box("Arc",cf,V(2*r*math.tan(math.pi/count)+.015,.02,.093),col)
-		end
-	end
-	box("Practice floor",CF(0,.49,-22),V(84,1.02,80),deck,true,Enum.Material.Concrete)
-	for i=-4,4 do strip(i*9,-22,.042,79,ink) end
-	for i=-6,1 do strip(0,i*9,83,.042,ink) end
-	strip(0,0,12.15,12.15,ink)
-	mark(0,-3.9,9,1.25,"O N E   F R A M E",white)
-	mark(0,3.78,6,.73,"R 6    /    M O T I O N",teal)
-	for _,x in {-5.5,5.5} do strip(x,0,.09,11,teal) end
-	circle(0,-20,10.1,white) circle(0,-20,9.73,teal)
-	circle(-21,-19,7.7,amber)
-	mark(0,-8.5,8.7,.93,"01     /     STRIKE",teal)
-	mark(-21,-9.76,10.8,1.03,"02     /     DEFLECT",amber)
-	mark(25,3,9,.95,"03     /     SPRINT",white)
-	mark(-13,-32,9,.96,"04     /     ASCENT",white)
-	for _,side in {-1,1} do
-		strip(11*side,-20,.078,22,ink)
-		box("Rail",CF(13*side,1.35,-42),V(.45,.72,28),ink,true)
-		for j=1,5 do
-			local x,z=side*(9+6*j),-51
-			if x>18 and x<32 then continue end
-			box("Pylon",CF(x,4.08,z),V(1.2,6.16,1.2),ink,true)
-			box("Band",CF(x,6.02,z),V(1.23,.38,1.23),side<0 and amber or teal)
-		end
-	end
-	box("Sprint track",CF(25,.49,-63),V(13,1.023,128),ink,true,Enum.Material.Asphalt)
-	for _,x in {19,31} do strip(x,-63,.144,127,teal) end
-	for n=1,12 do
-		local z=-10*n
-		strip(25,z,11.8,.083,n%5==0 and amber or white)
-		mark(29,z+1,1.81,.69,tostring(10*n),white)
-	end
-	for i=1,6 do
-		local h=i*.43
-		box("Step",CF(-13,1+h*.5,-33.5-2.28*i),V(8,h,2.28),i%2==0 and RGB(96,99,103) or RGB(112,116,121),true,Enum.Material.Rock)
-	end
-	box("Slope",CF(-22,2.1,-41)*A(math.rad(11),0,math.rad(4)),V(7,.35,14),RGB(153,111,71),true,Enum.Material.WoodPlanks)
-	local function dummy(name,x,z,scale,color)
-		local model=game.ServerStorage.OF_LabRig:Clone()
-		model.Name=name
-		model:ScaleTo(scale)
-		model["Body Colors"].TorsoColor3=color
-		model.HumanoidRootPart.Anchored=true
-		model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
-		for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
-		model:PivotTo(CF(x,1+3*scale,z)*A(0,math.pi,0))
-		model.Parent=map model:AddTag("OF_Dummy") if name~="Traverse" then model:AddTag("OF_Target") end
-		return model
-	end
-	dummy("Anchor",0,-16,1,RGB(45,122,129))
-	dummy("Counter",-21,-19,1.13,RGB(141,67,38))
-	local runner=dummy("Traverse",0,-26,.87,RGB(80,91,113))
-	local time=0
-	local conn
-	conn=game:GetService("RunService").Heartbeat:Connect(function(dt)
-		if not runner.Parent then conn:Disconnect() return end
-		time+=dt
-		local angle=time*1.32
-		runner:PivotTo(CF(7*math.sin(angle),3.61,-26)*A(0,math.pi-.58*math.cos(angle),0))
-	end)
-end
-return Lab
-end,
-["ServerStorage/PeerChecks"]=function(script,require)
--- Synthetic multi-actor checks for the server simulation and contact broad phase.
--- Timings exclude networking, replication, rendering, and Roblox scheduler work.
-
-return function(root)
-	local S = require(root.Simulation)
-	local P = require(root.Protocol)
-	local C = require(root.Contact)
-	local results = {}
-	local function run(name, callback)
-		local started = os.clock()
-		local ok, value = pcall(callback)
-		local row = { name=name, ok=ok, seconds=os.clock()-started }
-		if not ok then row.error=tostring(value) elseif type(value)=="table" then
-			for k,v in value do row[k]=v end
-		end
-		table.insert(results,row)
-	end
-	local V = Vector3.new
-	local function input(attack,move,yaw)
-		return {move=move or V(0,0,0),attack=attack or 0,yaw=yaw or 0,up=0,step=false,jump=false,sprint=false,fly=false}
-	end
-	local function actor(id, pos)
-		return { player={UserId=id}, s=S.new(pos,0), recv=os.clock(), seq=0,
-			stamp=os.clock(), budget=12, input=input() }
-	end
-	local function pairKey(a,b)
-		if a < b then return tostring(a).."/"..tostring(b) end
-		return tostring(b).."/"..tostring(a)
-	end
-	local function finiteVec(v)
-		return typeof(v)=="Vector3" and v.X==v.X and v.Y==v.Y and v.Z==v.Z
-			and v.Magnitude < 1e8
-	end
-	local function packet(actorRow, now, seq, i)
-		return P.accept(actorRow,now,seq,now,i)
-	end
-
-	run("mirrored crossing, hold, and disengage", function()
-		local a,b=actor(101,V(-1.4,3,0)),actor(202,V(1.4,3,0))
-		local cache={} local events,hold,final=0,0,0
-		for tick=1,240 do
-			local attackA=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Cross elseif tick==165 then S.AttackIds.Reverse else 0
-			local attackB=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Reverse elseif tick==165 then S.AttackIds.Cross else 0
-			S.step(a.s,input(attackA),nil)
-			S.step(b.s,input(attackB),nil)
-			cache=C.tick({a,b},cache)
-			for id,c in cache do
-				assert(id==pairKey(a.player.UserId,b.player.UserId),"unordered or incorrect pair key")
-				assert(finiteVec(c.impulse),"nonfinite impulse")
-				if c.new then events+=1 end
-				hold=math.max(hold,c.age) final=tick
-			end
-		end
-		assert(events>0 and hold>=2 and final<240,"preset swings did not contact or disengage")
-		assert(finiteVec(a.s.vel) and finiteVec(b.s.vel),"nonfinite actor velocity")
-		return {episodes=events,longest=hold,releasedAfter=final}
-	end)
-
-	run("sequence variation and respawn pair-cache isolation", function()
-		local oldA,oldB=actor(303,V(0,3,0)),actor(404,V(0,3,0))
-		local cache={ [pairKey(303,404)]={age=8,normal=V(1,0,0)} }
-		local now=os.clock()
-		for seq=1,6 do
-			local at=now+(seq-1)/60
-			assert(packet(oldA,at,seq,input(seq==1 and 1 or 0)),"valid sequence rejected")
-		end
-		local freshA,freshB=actor(505,V(0,3,0)),actor(606,V(0,3,0))
-		assert(cache[pairKey(505,606)]==nil,"respawn pair inherited previous cache")
-		local contacts=C.tick({freshA,freshB},cache)
-		for id,c in contacts do
-			assert(id==pairKey(505,606),"respawn emitted stale actor pair")
-			assert(not c.impulse or finiteVec(c.impulse),"respawn collision impulse invalid")
-		end
-		return { retainedOldPair=cache[pairKey(303,404)]~=nil }
-	end)
-
-	local function loadCase(count, dense)
-		local actors={}
-		local cols=math.ceil(math.sqrt(count))
-		for n=1,count do
-			local x=((n-1)%cols)*32
-			local z=math.floor((n-1)/cols)*32
-			if dense then x=((n-1)%4)*2; z=math.floor((n-1)/4)*2 end
-			actors[n]=actor(10000+n,V(x,3,z))
-		end
-		local cache,elapsed,distinct={}, {}, {}
-		for tick=1,120 do
-			local start=os.clock()
-			for n,a in ipairs(actors) do
-				local sway=(tick%12)*.002
-				S.step(a.s,input(tick%60==1 and S.AttackIds.Cross or 0,V(sway,0,.35)),nil)
-			end
-			local contacts=C.tick(actors,cache)
-			for id,c in contacts do
-				distinct[id]=true
-				assert(id==id:match("^%d+/%d+$"),"pair key is not ordered numeric IDs")
-				assert(not c.impulse or finiteVec(c.impulse),"nonfinite impulse")
-				assert(not c.impulse or c.impulse.Magnitude<=20.001,"impulse exceeded contact bound")
-				end
-			cache=contacts
-			elapsed[tick]=(os.clock()-start)*1000
-		end
-		table.sort(elapsed)
-		local total=0 for _,ms in elapsed do total+=ms end
-		local distinctCount=0 for _ in distinct do distinctCount+=1 end
-		return { synthetic=true, actorCount=count, ticks=120, dense=dense==true,
-			meanMilliseconds=total/#elapsed, maxMilliseconds=elapsed[#elapsed],
-			distinctPairContacts=distinctCount, contactedPairsCached=(function() local n=0 for _ in cache do n+=1 end return n end)(),
-			networkIncluded=false }
-	end
-
-	run("24 actor spatial-cell synthetic load",function() return loadCase(24,false) end)
-	run("32 actor spatial-cell synthetic load",function() return loadCase(32,false) end)
-	run("bounded dense 24 actor synthetic load",function() return loadCase(24,true) end)
-	return results
-end
-end,
-["ServerStorage/SimulationChecks"]=function(script,require)
--- Pure, deterministic regression checks for the simulation module.
--- Each case is isolated so one failure does not hide later results.
-local V = Vector3.new
-
-local function near(a, b, epsilon)
-	return math.abs(a - b) <= (epsilon or 1e-5)
-end
-
-local function sameVector(a, b, epsilon)
-	epsilon = epsilon or 1e-5
-	return (a - b).Magnitude <= epsilon
-end
-
-return function(S)
-	local results = { cases = {}, passed = 0, failed = 0 }
-	local function case(name, callback)
-		local started = os.clock()
-		local ok, err = pcall(callback)
-		local elapsed = os.clock() - started
-		local row = { name = name, ok = ok, seconds = elapsed }
-		if not ok then row.error = tostring(err)
-		results.failed += 1 else results.passed += 1 end
-		table.insert(results.cases, row)
-	end
-	local function fresh()
-		return S.new(V(0, 3, 0), 0)
-	end
-	local function replay()
-		local s = fresh()
-		for i = 1, 120 do
-			S.step(s, {
-				move = (i < 40 and V(0, 0, -1) or V(1, 0, 0)),
-				yaw = i < 60 and 0.2 or -0.15,
-				attack = if i % 48 == 1 then 1 + math.floor(i / 48) % S.AttackCount else 0,
-			}, nil)
-		end
-		return s
-	end
-
-	case("deterministic repeated input", function()
-		local a, b = replay(), replay()
-		assert(sameVector(a.pos, b.pos), "position diverged")
-		assert(sameVector(a.vel, b.vel), "velocity diverged")
-		assert(sameVector(a.omega, b.omega), "angular velocity diverged")
-		assert(sameVector(a.aim, b.aim), "aim diverged")
-		assert(a.active == b.active and a.burst == b.burst, "state diverged")
-	end)
-
-	case("preset swings keep bounded angular velocity", function()
-		local s=fresh()
-		S.step(s,{attack=S.AttackIds.Draw},nil)
-		for _=1,120 do S.step(s,{attack=0},nil) end
-		assert(s.weaponDrawn, "draw preset did not equip the sword")
-		for id=1,S.AttackIds.Draw-1 do
-			S.step(s,{attack=id},nil)
-			for _=1,90 do
-				S.step(s,{attack=0},nil)
-				assert(s.omega.Magnitude<=S.MaxOmega+1e-5,"swing exceeded omega limit")
-			end
-			assert(s.lastAttackId==id and s.active==1,"preset did not own the weapon")
-		end
-	end)
-
-	case("left click draws once, then starts the cross swing", function()
-		local s=fresh()
-		S.step(s,{attack=S.AttackIds.Cross},nil)
-		assert(s.lastAttackId==S.AttackIds.Draw and not s.weaponDrawn,"first click did not draw")
-		for _=1,120 do S.step(s,{attack=0},nil) end
-		assert(s.weaponDrawn,"draw did not complete")
-		S.step(s,{attack=S.AttackIds.Cross},nil)
-		assert(s.lastAttackId==S.AttackIds.Cross,"second click did not cross-swing")
-	end)
-
-	case("Light intent draws once, then starts the first combo route", function()
-		local s=fresh()
-		S.step(s,{attack=S.Intents.Light},nil)
-		assert(s.lastAttackId==S.AttackIds.Draw,"first Light did not draw")
-		for _=1,160 do S.step(s,{attack=0},nil) end
-		S.step(s,{attack=S.Intents.Light},nil)
-		assert(s.lastAttackId==S.AttackIds.Cross,"Light did not resolve to Cross")
-	end)
-
-	case("Strong intent resolves to a heavy route and a reaction cancels it", function()
-		local s=fresh()
-		S.step(s,{attack=S.AttackIds.Draw},nil)
-		for _=1,160 do S.step(s,{attack=0},nil) end
-		S.step(s,{attack=S.Intents.Strong},nil)
-		assert(s.lastAttackId~=0 and s.active==1,"Strong did not start a route")
-		S.react(s,"LightHit",0,1,1,0)
-		for _=1,3 do S.step(s,{attack=S.Intents.Light},nil) end
-		assert(S.reactionOf(s),"reaction not active")
-	end)
-
-	case("direct joint and aim fields do not steer", function()
-		local a,b=fresh(),fresh()
-		for i=1,90 do
-			local packet={move=V(0,0,-1),yaw=.2,attack=0}
-			S.step(a,packet,nil)
-			S.step(b,{move=packet.move,yaw=packet.yaw,attack=packet.attack,aim=V(2,1,1),active=4,drive=true},nil)
-		end
-		assert(sameVector(a.aim,b.aim) and a.active==1 and b.active==1, "untrusted limb fields affected the simulation")
-	end)
-
-	case("sustained flight does not spend burst", function()
-		local s = fresh()
-		s.burst=0
-		local burst = s.burst
-		for _ = 1, 180 do S.step(s, { fly = true, up = 1 }, nil) end
-		assert(s.flight == true, "flight did not remain enabled")
-		assert(s.burst >= burst and s.pos.Y>40, "flight consumed burst")
-	end)
-
-	case("vitality never heals", function()
-		local s = fresh()
-		s.vitality=42
-		local prior = s.vitality
-		for _ = 1, 300 do
-			S.step(s, { move = V(0, 0, -1), sprint = true, drive = true }, nil)
-			assert(s.vitality <= prior + 1e-6, "vitality increased")
-			prior = s.vitality
-		end
-	end)
-
-	case("jump transitions into step", function()
-		local s = fresh()
-		S.step(s, { jump = true }, nil)
-		local jumped = s.pos.Y > 3 or s.vel.Y > 0
-		S.step(s, {step=true, move=V(1,0,0)}, nil)
-		assert(jumped, "jump pulse had no effect")
-		assert(s.step == 1 and not s.ground, "step state missing after jump transition")
-	end)
-
-	case("step pulse respects cooldown", function()
-		local s = fresh()
-		S.step(s, { step = true }, nil)
-		local initial = s.step
-		local initialBurst = s.burst
-		local control=S.copy(s)
-		S.step(control, {}, nil)
-		S.step(s, { step = true }, nil)
-		assert(sameVector(s.pos, control.pos) and near(initialBurst,s.burst), "repeated pulse retriggered within cooldown")
-		assert(s.step == initial, "step state retriggered within cooldown")
-	end)
-
-	case("24 states repeated 60 Hz performance", function()
-		local states = {}
-		for i = 1, 24 do states[i] = fresh() end
-		local started = os.clock()
-		for frame = 1, 600 do
-			for i, s in ipairs(states) do
-				S.step(s, { move = V(0, 0, -1), yaw = 0.01 * (i % 5), drive = frame % 2 == 0 }, nil)
-			end
-		end
-		results.performance = {
-			states = #states,
-			framesPerState = 600,
-			steps = #states * 600,
-			seconds = os.clock() - started,
-		}
-	end)
-
-	return results
-end
-end,
-["ServerStorage/StrideChecks"]=function(script,require)
--- Offline real pose graph. Report sagittal angles in degrees with positive toward travel.
-return function(root)
-	local R,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
-	local results={}
-	for _,hz in {30,60,120} do
-		local model=game.ServerStorage.OF_LabRig:Clone()
-		local rig=R.new(model)
-		local s=S.new(Vector3.new(10,3,10),0)
-		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
-		L.init(a)
-		local info={fps=hz,front=0,back=0,split=0,drift=0,peak=0,avg=0,samples=0,walk=0,height=0,under=0}
-		local dt,tick=1/hz,0
-		local function pitch(k)
-			local cf=rig.goals[k]
-			return math.deg(math.atan2(cf.UpVector.Z,cf.UpVector.Y))
-		end
-		for f=1,hz*4 do
-			local t=f*dt
-			while tick<math.floor(t*60+.0001) do
-				tick+=1
-				S.step(s,{move=tick<193 and -Vector3.zAxis or Vector3.zero,sprint=tick>=60},nil)
-			end
-			a.frame=S.root(s)+s.vel*(t-tick/60)
-			L.update(a,dt,t)
-			local right,left=pitch("RF"),pitch("LF")
-			info.drift=math.max(info.drift,a.drift)
-			if t>.3 and t<.95 then info.walk=math.max(info.walk,math.abs(right-left)) end
-			if t>1.5 and t<3.16 then
-				info.front=math.max(info.front,right,left)
-				info.back=math.min(info.back,right,left)
-				info.split=math.max(info.split,math.abs(right-left))
-				info.avg+=math.abs(right-left) info.samples+=1
-				info.peak=math.max(info.peak,rig.peakRate)
-				for _,k in {"RF","LF"} do
-					local cf=rig.goals[k]
-					local clearance=cf.Y-cf.UpVector.Y-.5*(math.abs(cf.RightVector.Y)+math.abs(cf.LookVector.Y))
-					info.under=math.min(info.under,clearance) info.height=math.max(info.height,clearance)
-				end
-			end
-		end
-		info.avg/=info.samples
-		info.braked=a.mode=="Idle" and a.planted==2
-		info.finish=s.pos.Z
-		rig:destroy() model:Destroy()
-		table.insert(results,info)
-	end
-	return results
-end
-end,
-["ServerStorage/TerrainChecks"]=function(script,require)
--- Run in Studio's server during Play. Read-only world probes.
-return function()
-	local S=require(game.ReplicatedStorage.OneFrame.Simulation)
-	local v=Vector3.new
-	local tests={}
-	local function check(name,initial,dir,frames,expected)
-		local s=S.new(initial,0)
-		local p=RaycastParams.new()
-		p.RespectCanCollide=true
-		local minY,maxY=initial.Y,initial.Y
-		local peak=0
-		for i=1,frames do
-			S.step(s,{move=dir},p)
-			minY=math.min(minY,s.pos.Y) maxY=math.max(maxY,s.pos.Y)
-			if s.unembed then assert(s.linear.Magnitude==0,"correction generated momentum") end
-			peak=math.max(peak,s.correction.Magnitude)
-		end
-		local ok=expected(s,minY,maxY)
-		tests[name]={ok=ok,finish=s.pos,minY=minY,maxY=maxY,correction=peak}
-	end
-	check("railOverlap",v(-13,4,-30),-Vector3.zAxis,110,function(s,lo,hi) return lo>=3.98 and hi>6 end)
-	check("railApproach",v(-10,4,-30),-Vector3.xAxis,55,function(s,lo,hi) return s.pos.X> -12.78 and lo>3.98 and hi<4.1 end)
-	check("stairs",v(-11.3,4,-32),-Vector3.zAxis,102,function(s,lo,hi) return lo>3.98 and hi>6.5 end)
-	check("ramp",v(-22,4,-31),-Vector3.zAxis,80,function(s,lo,hi) return lo>3.98 and hi>5 end)
-	return tests
-end
-end,
-["ServerStorage/World/Builder"]=function(script,require)
--- ONE FRAME | World builder (server). Turns World/Layout data into Terrain + Parts.
--- Unverified in Studio (no Roblox runtime was available when this was written): see docs/KNOWN_LIMITATIONS.md.
--- Design rules: every placement comes from Layout (no random scatter here); structures are anchored,
--- non-colliding where decorative; only a limited number of PointLights exist; nothing glows except
--- small deliberate accents (lantern fire boxes, arena sigil, anomaly shards).
-local Tags=game:GetService("CollectionService")
-local Lighting=game:GetService("Lighting")
-local RS=game:GetService("ReplicatedStorage")
-local SS=game:GetService("ServerStorage")
-local L=require(RS.OneFrame.World.Layout)
-local B={}
-local V,CF,A=Vector3.new,CFrame.new,CFrame.Angles
-local RGB=Color3.fromRGB
-local M=Enum.Material
-local C={
-	stone=RGB(58,56,68), stoneDark=RGB(36,34,46), moss=RGB(44,58,52), wood=RGB(40,26,30), woodLight=RGB(74,50,44),
-	verm=RGB(122,30,42), roof=RGB(30,32,50), gold=RGB(170,138,80), paper=RGB(190,180,170), bamboo=RGB(52,76,60),
-	bambooLeaf=RGB(58,92,70), trunk=RGB(40,28,34), sakura=RGB(168,100,134), sakuraPale=RGB(206,150,170),
-	crimson=RGB(138,22,44), violet=RGB(104,52,176), fire=RGB(214,140,70),
-	pine=RGB(46,78,52), leaf=RGB(64,96,58), maple=RGB(178,60,48),
-}
-
-local CFG
-pcall(function() CFG=require(RS.OneFrame.Config) end)
-local PARTICLE_BUDGET=math.clamp((CFG and CFG.ParticleRate) or 120,40,220)
-local LIGHT_MAX=26
-local emitters=0
-local lit=0
-local vegN=0
-local function addLight(parent,range,brightness,color)
-	if lit>=LIGHT_MAX then return nil end
-	local l=Instance.new("PointLight") l.Range=range l.Brightness=brightness l.Color=color l.Shadows=false l.Parent=parent
-	lit+=1
-	return l
-end
-local function petals(parent,color,rate)
-	if emitters>=PARTICLE_BUDGET then return end
-	emitters+=1
-	local a=Instance.new("Attachment") a.Parent=parent
-	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/sparkles_main.dds"
-	e.Rate=rate e.Lifetime=NumberRange.new(4,7) e.Speed=NumberRange.new(.5,1.5) e.SpreadAngle=Vector2.new(180,180)
-	e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,.35),NumberSequenceKeypoint.new(1,.2)})
-	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.2),NumberSequenceKeypoint.new(.8,.4),NumberSequenceKeypoint.new(1,1)})
-	e.Color=ColorSequence.new(color) e.LightEmission=.15 e.Drag=1.5 e.Acceleration=Vector3.new(0,-1.2,0)
-	e.RotSpeed=NumberRange.new(-60,60) e.Rotation=NumberRange.new(0,360) e.LockedToPart=false e.Parent=a
-	return e
-end
-
-local root -- Folder in workspace
-local function folder(name,parent)
-	local f=Instance.new("Folder") f.Name=name f.Parent=parent or root return f
-end
-local function part(parent,name,size,cf,color,mat,o)
-	local p=Instance.new("Part")
-	p.Name=name p.Size=size p.CFrame=cf p.Color=color p.Material=mat or M.Slate
-	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=true p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
-	if o then
-		if o.shape then p.Shape=o.shape end
-		if o.transparency then p.Transparency=o.transparency end
-		if o.noShadow then p.CastShadow=false end
-		if o.collide~=nil then p.CanCollide=o.collide end
-		if o.tag then Tags:AddTag(p,o.tag) end
-	end
-	p.Parent=parent
-	return p
-end
-local function cyl(parent,name,h,d,cf,color,mat,o)
-	o=o or {} o.shape=Enum.PartType.Cylinder
-	-- Roblox cylinders run along X; rotate so the axis is vertical
-	return part(parent,name,V(h,d,d),cf*A(0,0,math.pi/2),color,mat,o)
-end
-local function ground(x,z) return L.height(x,z) end
-local function yield(n,every,counter) counter.n+=1 if counter.n%every==0 then task.wait() end end
-
--- ===== Lighting / sky =====
-function B.lighting()
-	Lighting.ClockTime=21.4 Lighting.Brightness=1.1 Lighting.GeographicLatitude=35
-	Lighting.Ambient=RGB(38,30,62) Lighting.OutdoorAmbient=RGB(46,38,76)
-	Lighting.ColorShift_Top=RGB(70,50,120) Lighting.EnvironmentDiffuseScale=.5 Lighting.EnvironmentSpecularScale=.4
-	Lighting.GlobalShadows=true Lighting.ShadowSoftness=.25
-	for _,c in Lighting:GetChildren() do if c:IsA("Atmosphere") then c:Destroy() end end
-	local a=Instance.new("Atmosphere")
-	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
-	a.Parent=Lighting
-	for _,n in {"OF_CC","OF_Bloom","OF_DOF","OF_Sky"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
-	local cc=Instance.new("ColorCorrectionEffect") cc.Name="OF_CC"
-	cc.Brightness=.02 cc.Contrast=.12 cc.Saturation=-.06 cc.TintColor=RGB(214,206,236) cc.Parent=Lighting
-	local bl=Instance.new("BloomEffect") bl.Name="OF_Bloom" bl.Intensity=.5 bl.Size=24 bl.Threshold=1.6 bl.Parent=Lighting
-	local dof=Instance.new("DepthOfFieldEffect") dof.Name="OF_DOF" dof.FarIntensity=.12 dof.FocusDistance=60 dof.InFocusRadius=40 dof.NearIntensity=.05 dof.Parent=Lighting
-	local sky=Instance.new("Sky") sky.Name="OF_Sky"
-	sky.SkyboxBk="rbxasset://textures/sky/sky51_bk.tex" sky.SkyboxDn="rbxasset://textures/sky/sky51_dn.tex"
-	sky.SkyboxFt="rbxasset://textures/sky/sky51_ft.tex" sky.SkyboxLf="rbxasset://textures/sky/sky51_lf.tex"
-	sky.SkyboxRt="rbxasset://textures/sky/sky51_rt.tex" sky.SkyboxUp="rbxasset://textures/sky/sky51_up.tex"
-	sky.StarCount=3000 sky.SunAngularSize=11 sky.MoonAngularSize=14 sky.Parent=Lighting
-end
-
--- ===== Terrain =====
-local function columnMaterial(x,z,h,top)
-	if top.road then return M.Cobblestone end
-	if top.river then return M.Mud end
-	if h>115 then return M.Snow end
-	if h>45 or top.slope>.75 then return M.Rock end
-	if h>22 then return M.Slate end
-	local zn=top.zone
-	if zn=="Sanctuary" then return M.Slate elseif zn=="Arena" or zn=="Ruins" then return M.Basalt
-	elseif zn=="Village" then return M.Ground end
-	if top.near then return M.Mud end
-	return M.Grass
-end
-function B.terrain(progress)
-	local T=workspace.Terrain
-	T:Clear()
-	local step,half=L.Step,L.Half
-	local bottom=-24
-	local c={n=0}
-	for x=-half+step*.5,half,step do
-		for z=-half+step*.5,half,step do
-			local h=L.height(x,z)
-			local rd=L.riverDist(x,z)
-			local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
-			for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
-			local mat=columnMaterial(x,z,h,top)
-			local height=h-bottom
-			local cap=math.min(4,height)
-			local sub=mat
-			if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
-			if height>cap+.5 then
-				T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub)
-			end
-			T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
-			if rd<0 and h<L.BaseY-1 then -- river water
-				T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
-			end
-			yield(1,260,c)
-		end
-		if progress then progress(x) end
-	end
-end
-
--- ===== Structures =====
-local function torii(f,o)
-	local s=o.scale or 1
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Torii" m.Parent=f
-	local w,h=7.5*s,11*s
-	for _,sd in {-1,1} do
-		cyl(m,"Pillar",h,1.35*s,CF(o.x+sd*w*.5,y+h*.5,o.z),C.verm,M.WoodPlanks)
-		cyl(m,"Base",.9*s,1.8*s,CF(o.x+sd*w*.5,y+.45*s,o.z),C.stoneDark,M.Slate)
-	end
-	part(m,"Nuki",V(w+1.6*s,.9*s,.9*s),CF(o.x,y+h*.78,o.z),C.verm,M.WoodPlanks)
-	part(m,"Kasagi",V(w+5*s,1.2*s,1.5*s),CF(o.x,y+h+.5*s,o.z),C.wood,M.Wood)
-	for _,sd in {-1,1} do -- upturned tips
-		part(m,"Tip",V(2.2*s,1.1*s,1.4*s),CF(o.x+sd*(w*.5+2.6*s),y+h+.95*s,o.z)*A(0,0,-sd*.22),C.wood,M.Wood,{decor=true})
-	end
-	part(m,"Shimaki",V(w+5.4*s,.5*s,1.8*s),CF(o.x,y+h+1.3*s,o.z),C.roof,M.Slate,{decor=true})
-	-- gold fittings: restrained
-	for _,sd in {-1,1} do part(m,"Fitting",V(.5*s,.5*s,1.45*s),CF(o.x+sd*w*.5,y+h*.78,o.z),C.gold,M.Metal,{decor=true}) end
-end
-local function lantern(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Lantern" m.Parent=f
-	part(m,"Base",V(1.6,.6,1.6),CF(o.x,y+.3,o.z),C.stoneDark,M.Slate)
-	part(m,"Post",V(.8,3,.8),CF(o.x,y+2.1,o.z),C.stone,M.Slate)
-	part(m,"Box",V(1.5,1.4,1.5),CF(o.x,y+4.3,o.z),C.stoneDark,M.Slate)
-	local fire=part(m,"Flame",V(.9,.9,.9),CF(o.x,y+4.3,o.z),C.fire,o.lit and M.Neon or M.Slate,{decor=true,noShadow=true})
-	if o.lit then
-		fire.Transparency=.15
-		addLight(fire,16,.9,RGB(230,150,90))
-	else fire.Color=C.stoneDark end
-	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
-	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
-end
-local function shrine(f,o,sanct)
-	local x,z=o.x,o.z
-	local y=ground(x,z)
-	local m=Instance.new("Model") m.Name="ShrineHall" m.Parent=f
-	for i=1,4 do part(m,"Step",V(o.w-2+ (4-i)*1.5,.6,2),CF(x,y+.3*i,z-o.d*.5-6+i*1.6),C.stone,M.Slate) end
-	part(m,"Platform",V(o.w+3,2.4,o.d+3),CF(x,y+1.2,z),C.stoneDark,M.Slate)
-	local top=y+2.4
-	for i=-2,2 do for _,sd in {-1,1} do
-		cyl(m,"Pillar",8,1.1,CF(x+i*(o.w*.5-1)*.5,top+4,z+sd*(o.d*.5-1)),C.verm,M.WoodPlanks)
-	end end
-	part(m,"BackWall",V(o.w-2,8,.8),CF(x,top+4,z+o.d*.5-1),C.wood,M.Wood)
-	part(m,"SideWallL",V(.8,8,o.d-2),CF(x-o.w*.5+1,top+4,z),C.wood,M.Wood)
-	part(m,"SideWallR",V(.8,8,o.d-2),CF(x+o.w*.5-1,top+4,z),C.wood,M.Wood)
-	part(m,"Beam",V(o.w+1,1,o.d+1),CF(x,top+8.5,z),C.wood,M.Wood)
-	-- gable roof: two pitched slabs
-	local pitch=.5
-	local half=(o.d+8)*.5/math.cos(pitch)
-	for _,sd in {-1,1} do
-		part(m,"Roof",V(o.w+8,1,half),CF(x,top+11.2,z+sd*(o.d+8)*.25)*A(sd*pitch,0,0),C.roof,M.Slate)
-	end
-	part(m,"Ridge",V(o.w+9,.9,1.2),CF(x,top+13.4,z),C.stoneDark,M.Slate,{decor=true})
-	for _,sd in {-1,1} do part(m,"Ornament",V(1.6,1.8,1.6),CF(x+sd*(o.w*.5+4),top+13.6,z),C.gold,M.Metal,{decor=true}) end
-	-- offering box and a single warm accent
-	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
-	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
-	addLight(lamp,26,1.1,RGB(220,140,90))
-	-- sanctuary courtyard paving
-	for i=-3,3 do for j=-3,3 do
-		if (i+j)%2==0 then part(f,"Flag",V(9,.12,9),CF(sanct.x+i*10,ground(sanct.x+i*10,sanct.z+j*9)+.06,sanct.z-8+j*9),C.stone,M.Slate,{decor=true,noShadow=true}) end
-	end end
-end
-local function pagoda(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="TemplePagoda" m.Parent=f
-	part(m,"Plinth",V(40,2.5,34),CF(o.x,y+1.25,o.z),C.stoneDark,M.Slate)
-	for i=1,5 do part(m,"Stair",V(14,.8,2.2),CF(o.x,y+.4*i,o.z-17-(5-i)*2.2+4.4),C.stone,M.Slate) end
-	local base=y+2.5
-	local w=18
-	for t=1,4 do
-		local h=7
-		part(m,"Tier"..t,V(w,h,w),CF(o.x,base+h*.5,o.z),t%2==0 and C.wood or C.verm,M.WoodPlanks)
-		part(m,"Roof"..t,V(w+7,.9,w+7),CF(o.x,base+h+.45,o.z),C.roof,M.Slate)
-		part(m,"RoofUp"..t,V(w+3,.8,w+3),CF(o.x,base+h+1.2,o.z),C.stoneDark,M.Slate,{decor=true})
-		for _,sx in {-1,1} do for _,sz in {-1,1} do
-			part(m,"Horn",V(1.4,.7,1.4),CF(o.x+sx*(w+7)*.5,base+h+1,o.z+sz*(w+7)*.5)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
-		end end
-		base+=h+1.6 w-=3
-	end
-	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
-	for i=1,3 do cyl(m,"Ring",.35,2.4-i*.5,CF(o.x,base+1.5+i*1.9,o.z),C.gold,M.Metal,{decor=true}) end
-	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
-	addLight(lamp,40,1.2,RGB(200,50,70))
-end
-local function gableRoof(m,cf,w,d,baseY,rh,col)
-	local over=2.6
-	local span=d+over*2
-	local half=span*.5
-	local pitch=math.atan2(rh,half)
-	local slopeLen=math.sqrt(rh*rh+half*half)+.6
-	for _,sd in {-1,1} do
-		part(m,"Roof",V(w+over*2,.8,slopeLen),cf*CF(0,baseY+rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
-		part(m,"Eave",V(w+over*2,.55,1.8),cf*CF(0,baseY+.15,sd*(half+.5))*A(-sd*.30,0,0),C.roof,M.Slate,{decor=true})
-		part(m,"Bracket",V(w+over*2,.4,.5),cf*CF(0,baseY-.3,sd*(half-.2)),C.wood,M.Wood,{decor=true})
-	end
-	part(m,"Ridge",V(w+over*2+.8,.75,1.2),cf*CF(0,baseY+rh+.25,0),C.stoneDark,M.Slate,{decor=true})
-	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.3,1.5,1.3),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
-end
-local function house(f,h)
-	local y=ground(h.x,h.z)
-	local m=Instance.new("Model") m.Name="House" m.Parent=f
-	local cf=CF(h.x,y,h.z)*A(0,h.yaw,0)
-	local function p(name,size,off,color,mat,o) return part(m,name,size,cf*CF(off),color,mat,o) end
-	p("Foundation",V(h.w+1,1.2,h.d+1),V(0,.6,0),C.stoneDark,M.Slate)
-	p("Walls",V(h.w,6,h.d),V(0,4.2,0),C.paper,M.Fabric)
-	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.2,.7),V(sx*h.w*.5,4.3,sz*h.d*.5),C.wood,M.Wood) end end
-	p("Door",V(2.6,4.4,.3),V(0,3.4,-h.d*.5-.1),C.wood,M.Wood,{decor=true})
-	gableRoof(m,cf,h.w,h.d,7.6,2.8)
-end
-local function pillar(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="RuinPillar" m.Parent=f
-	cyl(m,"Shaft",o.h,2.4,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,o.lean*.6),C.stone,M.Slate)
-	part(m,"Base",V(3.4,.9,3.4),CF(o.x,y+.45,o.z),C.stoneDark,M.Slate)
-	if o.broken then
-		part(m,"Fallen",V(o.h*.45,2.2,2.2),CF(o.x+3,y+1.1,o.z+2)*A(0,.9,.15),C.stone,M.Slate,{decor=true})
-	else
-		part(m,"Capital",V(3.6,.9,3.6),CF(o.x,y+o.h+.2,o.z)*A(o.lean,0,o.lean*.6),C.stoneDark,M.Slate)
-	end
-end
-local function bamboo(f,o,counter)
-	local y=ground(o.x,o.z)
-	local s=cyl(f,"Bamboo",o.h,.55,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,-o.lean*.7),C.bamboo,M.Wood,{decor=true,noShadow=true,tag="OF_Sway"})
-	s.CanCollide=false
-	counter.n+=1
-	if counter.n%3==0 then
-		local lf=part(f,"Leaves",V(5,2.2,5),CF(o.x,y+o.h-1,o.z)*A(o.lean,0,-o.lean*.7),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-		lf.Size=V(5,2.2,5)
-	end
-end
-local function sakura(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	local m=Instance.new("Model") m.Name="Sakura" m.Parent=f
-	cyl(m,"Trunk",9*s,1.5*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.08),C.trunk,M.Wood)
-	for i,off in {V(0,0,0),V(3,-1,1.5),V(-3,-.5,-1.5),V(.5,1.5,-3),V(-1,.8,3)} do
-		part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(10+off.Y)*s,o.z+off.Z*s),i%2==0 and C.sakura or C.sakuraPale,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
-	end
-	return m
-end
-local function bridge(f)
-	local b=L.Bridge
-	local m=Instance.new("Model") m.Name="ArchBridge" m.Parent=f
-	local n=10
-	local seg=b.length/n
-	for i=1,n do
-		local t0=(i-.5)/n
-		local y=2.8+3.4*(1-(2*t0-1)^2)
-		local t1=(i)/n local t2=(i-1)/n
-		local y1=2.8+3.4*(1-(2*t1-1)^2) local y2=2.8+3.4*(1-(2*t2-1)^2)
-		local z=b.z-b.length*.5+(i-.5)*seg
-		local ang=math.atan2(y1-y2,seg)
-		local cf=CF(b.x,y,z)*A(-ang,0,0)
-		part(m,"Deck",V(b.width,.7,seg+.3),cf,C.woodLight,M.WoodPlanks)
-		for _,sd in {-1,1} do
-			part(m,"Rail",V(.35,.35,seg+.3),cf*CF(sd*(b.width*.5-.2),1.9,0),C.verm,M.WoodPlanks,{decor=true})
-			if i%2==1 then part(m,"Post",V(.6,2.4,.6),cf*CF(sd*(b.width*.5-.2),1.2,0),C.verm,M.WoodPlanks,{decor=true}) end
-		end
-		if i==3 or i==8 then for _,sd in {-1,1} do part(m,"Pier",V(1.8,9,1.8),CF(b.x+sd*(b.width*.5-.6),y-4.5,z),C.stoneDark,M.Slate) end end
-	end
-end
-local function waterfall(f)
-	local x,z=-236,176
-	local top=math.min(L.height(x,z),70)
-	local m=Instance.new("Model") m.Name="Waterfall" m.Parent=f
-	local sheet=part(m,"Sheet",V(10,top+2,1.4),CF(x+1.5,(top+2)*.5-2,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.55})
-	local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(top+2)*.5,0)
-	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=14 e.Lifetime=NumberRange.new(2,3.5)
-	e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(60,60) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,4),NumberSequenceKeypoint.new(1,12)})
-	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.7),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
-	local pool=cyl(m,"PlungePool",.6,16,CF(x+1.5,ground(x+1.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
-	pool.CanQuery=false pool.CanTouch=false
-end
-local function anomaly(f,o)
-	local m=Instance.new("Model") m.Name="Anomaly_"..o.kind m.Parent=f
-	local y0=ground(o.x,o.z)+o.y
-	for i=1,o.n do
-		local a=i/o.n*math.pi*2
-		local s=part(m,"Shard",V(.9,3.8+(i%3),.9),CF(o.x+math.cos(a)*o.r,y0+(i%3)*1.2,o.z+math.sin(a)*o.r)*A(.3*i,a,.2),(i%2==0) and C.violet or C.crimson,M.Glass,{decor=true,noShadow=true,transparency=.2,tag="OF_Float"})
-		s:SetAttribute("cx",o.x) s:SetAttribute("cy",y0) s:SetAttribute("cz",o.z) s:SetAttribute("r",o.r) s:SetAttribute("a",a) s:SetAttribute("k",(i%3)+1)
-	end
-end
-local function arena(f)
-	local zn=L.Zones[4]
-	local m=Instance.new("Model") m.Name="RuinedArena" m.Parent=f
-	local y=ground(zn.x,zn.z)
-	cyl(m,"Floor",1.6,60,CF(zn.x,y+.8,zn.z),C.stoneDark,M.Basalt)
-	for i,r in {26,18,10} do
-		cyl(m,"Ring",.12,r*2,CF(zn.x,y+1.66+i*.01,zn.z),i==2 and C.crimson or C.stone,i==2 and M.Neon or M.Slate,{decor=true,noShadow=true})
-	end
-	cyl(m,"Sigil",.14,5,CF(zn.x,y+1.7,zn.z),C.crimson,M.Neon,{decor=true,noShadow=true}).Transparency=.35
-	for i=1,4 do part(m,"Step",V(10,.5,2),CF(zn.x,y+.3,zn.z-30-i*1.2+1.2)*A(0,0,0),C.stone,M.Slate) end
-end
-local function prop(f,o)
-	local y=ground(o.x,o.z)
-	local p
-	if o.kind=="Urn" then
-		p=cyl(f,"Urn",2.6,1.9,CF(o.x,y+1.3,o.z),C.stoneDark,M.Slate,{tag="OF_Destructible"})
-		p:SetAttribute("Hp",1)
-	else
-		p=part(f,"Crate",V(2.6,2.6,2.6),CF(o.x,y+1.3,o.z)*A(0,o.yaw,0),C.woodLight,M.WoodPlanks,{tag="OF_Destructible"})
-		p:SetAttribute("Hp",2)
-	end
-end
-local function dummy(f,d)
-	local rig=SS:FindFirstChild("OF_LabRig")
-	if not rig then return end
-	local model=rig:Clone()
-	model.Name=d.name
-	model.HumanoidRootPart.Anchored=true
-	model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
-	for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
-	local y=ground(d.x,d.z)+1.6
-	model:PivotTo(CF(V(d.x,y+3,d.z),V(d.faceX,y+3,d.faceZ)))
-	model.Parent=f
-	model:AddTag("OF_Dummy") model:AddTag("OF_Target")
-end
-
-local function ricePaddy(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="RicePaddy" m.Parent=f
-	local cf=CF(o.x,y,o.z)*A(0,o.yaw,0)
-	part(m,"Berm",V(o.w+1.2,.8,o.d+1.2),cf*CF(0,.4,0),C.moss,M.Ground)
-	local w=part(m,"Water",V(o.w,.3,o.d),cf*CF(0,.78,0),RGB(70,96,110),M.SmoothPlastic,{decor=true,transparency=.35,noShadow=true})
-	w.CanQuery=false w.CanTouch=false
-	local rows=math.floor(o.d/2.2)
-	for i=1,rows do
-		part(m,"Shoots",V(o.w-1,.9,.5),cf*CF(0,1.2,-o.d*.5+i*2.2-1.1),C.bambooLeaf,M.Grass,{decor=true,noShadow=true})
-	end
-end
-local function pond(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Pond" m.Parent=f
-	cyl(m,"Bed",1.2,o.r*2,CF(o.x,y-.4,o.z),C.stoneDark,M.Mud)
-	local water=cyl(m,"Water",.4,o.r*2-1,CF(o.x,y+.1,o.z),RGB(64,90,108),M.SmoothPlastic,{decor=true,transparency=.3,noShadow=true})
-	water.CanQuery=false water.CanTouch=false
-	for i=1,12 do local a=i/12*6.283 part(m,"Rim",V(2,1,1.6),CF(o.x+math.cos(a)*o.r,y+.3,o.z+math.sin(a)*o.r)*A(0,a,0),C.stone,M.Rock,{decor=true}) end
-	if emitters<PARTICLE_BUDGET then
-		emitters+=1
-		local a=Instance.new("Attachment") a.Parent=water
-		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=5 e.Lifetime=NumberRange.new(3,5)
-		e.Speed=NumberRange.new(.2,.6) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,7)})
-		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.8),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(150,160,190)) e.LightEmission=.05 e.Parent=a
-	end
-end
-local function stoneStairs(f,o)
-	local m=Instance.new("Model") m.Name="StoneStairs" m.Parent=f
-	for i=1,o.steps do
-		local t=(i-.5)/o.steps
-		local y=o.y0+(o.y1-o.y0)*t
-		part(m,"Step",V(10,.7,2.2),CF(o.x,y+.35,o.z+(i-o.steps*.5)*2.0*o.dir),C.stone,M.Slate)
-	end
-end
-local function mapleTree(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	local m=Instance.new("Model") m.Name="Maple" m.Parent=f
-	cyl(m,"Trunk",8*s,1.3*s,CF(o.x,y+4*s,o.z)*A(.04,0,.06),C.trunk,M.Wood)
-	for i,off in {V(0,0,0),V(2.6,-.6,1.2),V(-2.6,-.3,-1.2),V(.4,1.2,-2.4)} do
-		part(m,"Canopy",V(6.5*s,3.8*s,6.5*s),CF(o.x+off.X*s,y+(9+off.Y)*s,o.z+off.Z*s),i%2==0 and C.maple or C.crimson,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
-	end
-	return m
-end
-local function forestTree(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	local m=Instance.new("Model") m.Name="Forest_"..o.kind m.Parent=f
-	if o.kind=="pine" then
-		cyl(m,"Trunk",12*s,1.1*s,CF(o.x,y+6*s,o.z),C.trunk,M.Wood)
-		for i=1,3 do
-			local r=(4.5-i*1.1)*s
-			part(m,"Tier",V(r*2,3*s,r*2),CF(o.x,y+(7+i*2.6)*s,o.z),C.pine,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-		end
-	else
-		local col=if o.kind=="maple" then C.maple else C.leaf
-		cyl(m,"Trunk",9*s,1.3*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.07),C.trunk,M.Wood)
-		for i,off in {V(0,0,0),V(2.8,-.5,1.4),V(-2.8,-.4,-1.4),V(.5,1.3,-2.6)} do
-			part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(9.5+off.Y)*s,o.z+off.Z*s),col,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
-		end
-	end
-	return m
-end
-local function well(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Well" m.Parent=f
-	cyl(m,"Ring",2,4,CF(o.x,y+1,o.z),C.stone,M.Slate)
-	cyl(m,"Water",.2,3,CF(o.x,y+1.6,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
-	for _,sd in {-1,1} do part(m,"Post",V(.5,4,.5),CF(o.x+sd*1.8,y+3,o.z),C.wood,M.Wood) end
-	part(m,"Beam",V(4.4,.5,.6),CF(o.x,y+5,o.z),C.wood,M.Wood)
-	gableRoof(m,CF(o.x,y+5,o.z),4.4,3,0,1.4)
-end
-function B.sanctuaryZone(f,W)
-	local s=W.sanctuary
-	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
-	p.CanQuery=false p.CanTouch=false
-	Tags:AddTag(p,"OF_Sanctuary")
-	local sp=Instance.new("SpawnLocation")
-	sp.Name="ShrineSpawn" sp.Anchored=true sp.Neutral=true sp.Duration=0 sp.Size=V(8,.4,8)
-	sp.CFrame=CF(W.spawn.x,ground(W.spawn.x,W.spawn.z)+.2,W.spawn.z) sp.Material=M.Slate sp.Color=C.stoneDark sp.Transparency=0
-	sp.Parent=f
-end
-
--- Public: build everything. Idempotent via attribute. Returns stats table.
-function B.build(log)
-	log=log or function() end
-	if workspace:GetAttribute("OF_WorldBuilt") then return {skipped=true} end
-	workspace:SetAttribute("OF_WorldBuilt",true)
-	local t0=os.clock()
-	root=workspace:FindFirstChild("OF_World") or Instance.new("Folder") root.Name="OF_World" root.Parent=workspace
-	B.lighting()
-	local W=L.generate()
-	local errs=L.validate(W)
-	if #errs>0 then log("layout validation: "..table.concat(errs,"; ")) end
-	B.terrain()
-	log("terrain done "..("%.1fs"):format(os.clock()-t0))
-	local c={n=0}
-	local fStruct=folder("Structures") local fVeg=folder("Vegetation") local fLight=folder("Lanterns")
-	for _,o in W.torii do torii(fStruct,o) yield(1,4,c) end
-	shrine(fStruct,W.shrine,W.sanctuary) pagoda(fStruct,W.pagoda) arena(fStruct) bridge(fStruct) waterfall(fStruct)
-	for _,h in W.houses do house(fStruct,h) end
-	for _,p in W.pillars do pillar(fStruct,p) end
-	task.wait()
-	for _,o in W.lanterns do lantern(fLight,o) end
-	local n={n=0}
-	for _,o in W.bamboo do bamboo(fVeg,o,n) yield(1,60,c) end
-	for _,o in W.sakura do local sm=sakura(fVeg,o) if vegN%2==0 and sm then petals(sm:FindFirstChild("Canopy"),C.sakuraPale,3) end vegN+=1 yield(1,10,c) end
-	for _,r in W.rocks do
-		local y=ground(r.x,r.z)
-		part(fVeg,"Rock",V(r.s*1.6,r.s,r.s*1.3),CF(r.x,y+r.s*.35,r.z)*A(.1,r.yaw,.12),C.stone,M.Rock)
-	end
-	for _,o in W.paddies or {} do ricePaddy(fStruct,o) end
-	if W.pond then pond(fVeg,W.pond) end
-	for _,o in W.stairs or {} do stoneStairs(fStruct,o) end
-	if W.well then well(fStruct,W.well) end
-	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
-	for _,o in W.forest or {} do forestTree(fVeg,o) yield(1,40,c) end
-	for _,o in W.props do prop(fStruct,o) end
-	for _,o in W.anomalies do anomaly(fStruct,o) end
-	B.sanctuaryZone(fStruct,W)
-	local fDummy=folder("Targets")
-	for _,d in W.dummies do dummy(fDummy,d) end
-	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,layoutErrors=#errs}
-	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
-	return stats
-end
-return B
-
-end,
-["ServerStorage/UnitTest/RunUnitTest"]=function(script,require)
--- RunUnitTest: discovers and runs unit test cases under ServerStorage.UnitTest.Cases.
--- Each case module returns: function(t) ... end, using t.test(name, fn) and t.expect.
--- Usage: require(ServerStorage.UnitTest.RunUnitTest)(filter, timeout)
---   filter   optional string; runs only case modules whose name contains it
---   timeout  optional seconds per case (default 5)
-local ServerStorage = game:GetService("ServerStorage")
-
-local function fmt(v)
-	if type(v) == "string" then return string.format("%q", v) end
-	return tostring(v)
-end
-
-local expect = {}
-function expect.equal(actual, expected)
-	if actual ~= expected then
-		error(string.format("expected %s, got %s", fmt(expected), fmt(actual)), 2)
-	end
-end
-function expect.truthy(value)
-	if not value then error(string.format("expected truthy, got %s", fmt(value)), 2) end
-end
-function expect.falsy(value)
-	if value then error(string.format("expected falsy, got %s", fmt(value)), 2) end
-end
-function expect.near(actual, expected, tolerance) -- use for floating point results
-	tolerance = tolerance or 1e-6
-	if type(actual) ~= "number" or math.abs(actual - expected) > tolerance then
-		error(string.format("expected %s within %s of %s", fmt(actual), fmt(tolerance), fmt(expected)), 2)
-	end
-end
-function expect.throws(fn) -- asserts fn raises; returns the error message
-	local ok, err = pcall(fn)
-	if ok then error("expected the function to throw, but it returned normally", 2) end
-	return err
-end
-function expect.deepEqual(actual, expected)
-	local function eq(a, b)
-		if a == b then return true end
-		if type(a) ~= "table" or type(b) ~= "table" then return false end
-		for k, v in pairs(a) do if not eq(v, b[k]) then return false end end
-		for k in pairs(b) do if a[k] == nil then return false end end
-		return true
-	end
-	if not eq(actual, expected) then error("tables are not deeply equal", 2) end
-end
-
--- Runs one test in isolation with a yield-based timeout.
--- A case that never yields (for example a tight infinite loop) cannot be
--- preempted; the timeout only bounds cases that yield while waiting.
-local function runOne(fn, timeout)
-	local done, ok, err = false, false, nil
-	local cpuStart = os.clock()
-	task.spawn(function()
-		ok, err = pcall(fn)
-		done = true
-	end)
-	local waited = 0
-	while not done and waited < timeout do
-		waited += task.wait()
-	end
-	local elapsed = waited > 0 and waited or (os.clock() - cpuStart)
-	if not done then
-		return "timeout", elapsed, string.format("exceeded %.1fs", timeout)
-	elseif ok then
-		return "pass", elapsed, nil
-	else
-		return "fail", elapsed, tostring(err)
-	end
-end
-
-return function(filter, timeout)
-	timeout = timeout or 5
-	local totals = { run = 0, passed = 0, failed = 0 }
-	local sessionStart = os.clock()
-
-	for _, module in ipairs(ServerStorage.UnitTest.Cases:GetDescendants()) do
-		if module:IsA("ModuleScript") and (filter == nil or string.find(module.Name, filter, 1, true)) then
-			local okRequire, caseFn = pcall(require, module)
-			if not okRequire or type(caseFn) ~= "function" then
-				totals.run += 1; totals.failed += 1
-				warn(string.format("[FAIL] %s | case did not return a function: %s", module.Name, tostring(caseFn)))
-			else
-				local t = { expect = expect }
-				function t.test(name, fn)
-					totals.run += 1
-					local status, elapsed, message = runOne(fn, timeout)
-					if status == "pass" then
-						totals.passed += 1
-						print(string.format("[PASS] %s > %s (%.3fs)", module.Name, name, elapsed))
-					else
-						totals.failed += 1
-						warn(string.format("[%s] %s > %s (%.3fs) | %s", string.upper(status), module.Name, name, elapsed, message))
-					end
-				end
-				local okRun, runErr = pcall(caseFn, t)
-				if not okRun then
-					totals.run += 1; totals.failed += 1
-					warn(string.format("[FAIL] %s | error while building cases: %s", module.Name, tostring(runErr)))
-				end
-			end
-		end
-	end
-
-	print(string.format("[SUMMARY] %d run, %d passed, %d failed, %.3fs", totals.run, totals.passed, totals.failed, os.clock() - sessionStart))
-	return totals
-end
-
-end,
-["ServerStorage/UnitTest/Cases/Foundation_Test"]=function(script,require)
-return function(t)
-	local r=game.ReplicatedStorage.OneFrame
-	local D,M=require(r.Dynamics),require(r.Motion)
-	local expect=t.expect
-	for _,z in {.45,1} do
-		t.test("spring response independent of step size "..z,function()
-			local u,v=D.step(0,1,6,13,z,.5)
-			for _,hz in {10,30,60,144,240} do
-				local x,y=0,1
-				for _=1,hz/2 do x,y=D.step(x,y,6,13,z,1/hz) end
-				expect.near(x,u,.00001)
-				expect.near(y,v,.00001)
-			end
-		end)
-	end
-	t.test("closest pair of finite blade segments",function()
-		local p,d=D.closest(-Vector3.xAxis,Vector3.xAxis,-Vector3.yAxis,Vector3.yAxis)
-		expect.near(p.Magnitude,0)
-		expect.near(d,0)
-		local _,gap=D.closest(Vector3.zero,Vector3.xAxis,Vector3.yAxis,Vector3.xAxis+Vector3.yAxis)
-		expect.near(gap,1)
-	end)
-	local base=require(r.Config).Weapon.Relaxed
-	t.test("every action fires once and returns to stance at 10 through 240 Hz",function()
-		for _,a in M.Moves do
-			for _,hz in {10,30,60,144,240} do
-				local s=M.new()
-				expect.truthy(M.start(s,a.name,0))
-				local n=0
-				for j=0,math.ceil(a.total*hz)+2 do
-					local p=M.sample(s,j/hz,base,1)
-					if s.strike then n+=1 end
-					for _,x in p do expect.truthy(math.abs(x)<1000) end
-				end
-				expect.equal(n,1)
-				expect.equal(s.move,nil)
-				expect.equal(s.phase,"Ready")
-			end
-		end
-	end)
-	t.test("feint interrupts anticipation continuously, late cancel rejected",function()
-		local s=M.new()
-		for i=1,300 do
-			local stamp=i*2
-			M.start(s,"Heavy",stamp)
-			local before=M.sample(s,stamp+.1,base,1)
-			expect.truthy(M.start(s,"Feint",stamp+.1))
-			local after=M.sample(s,stamp+.1,base,1)
-			for k=1,10 do expect.near(after[k],before[k]) end
-			M.sample(s,stamp+.6,base,1)
-			M.start(s,"Heavy",stamp+.7)
-			M.sample(s,stamp+1.12,base,1)
-			expect.falsy(M.start(s,"Feint",stamp+1.12))
-			expect.truthy(M.start(s,"Interrupt",stamp+1.12))
-			M.sample(s,stamp+1.6,base,1)
-		end
-	end)
-	t.test("no lost contact crossing an active window during a hitch",function()
-		local s=M.new()
-		M.start(s,"Parry",0)
-		M.sample(s,.22,base,1)
-		expect.equal(s.strike.name,"Parry")
-		M.sample(s,.23,base,1)
-		expect.equal(s.strike,nil)
-	end)
-end
-end,
 ["ReplicatedStorage/OneFrame/Camera"]=function(script,require)
 local D=require(script.Parent.Dynamics)
 local Camera={}
@@ -5802,475 +4180,457 @@ return table.freeze({
 })
 
 end,
-["ReplicatedStorage/OneFrame/World/Atmosphere"]=function(script,require)
--- ONE FRAME | Client atmosphere: post-processing, camera-following petals/motes, wind sway of tagged
--- vegetation (nearest N only), floating anomaly shards. All per-frame work is bounded and quality scaled.
-local RS=game:GetService("RunService")
-local Lighting=game:GetService("Lighting")
-local Tags=game:GetService("CollectionService")
-local Pal=require(script.Parent.Parent.VFX.Palette)
-local A={}
-local V,CF=Vector3.new,CFrame.new
-local NS,NK=Pal.NS,Pal.NK
-local SWAY_RANGE,SWAY_MAX=150,110
+["ReplicatedStorage/OneFrame/Route/Reactions"]=function(script,require)
+-- ONE FRAME | Controlled hit-reaction library. Pure numbers, deterministic.
+-- Every reaction is an authored displacement + rotation + lift profile. The
+-- simulation samples it each tick; no physics forces are applied to victims.
+local Routes=require(script.Parent.Routes)
+local Rx={Defs={},Order={}}
+local pi=math.pi
+local GRAVITY=128 -- must equal Tuning.Gravity (asserted in tests)
+Rx.Gravity=GRAVITY
 
-local conn,folder
-local sway,float={},{}
-local function fx(class,name,props)
-	local o=Lighting:FindFirstChild(name) or Instance.new(class)
-	o.Name=name
-	for k,v in props do o[k]=v end
-	o.Parent=Lighting
-	return o
+local function def(name,d)
+	d.name=name
+	d.moveDur=d.moveDur or .2
+	d.dist=d.dist or 0
+	d.yaw=d.yaw or 0
+	d.lift=d.lift or 0
+	d.shape=d.shape or "burst"
+	d.launchV=if d.lift>0 then math.sqrt(2*GRAVITY*d.lift) else 0
+	d.anim=d.anim or "Hit"
+	d.power=d.power or 1
+	d.invuln=d.invuln or 0
+	d.hitstop=d.hitstop or .03
+	d.lockAttack=d.lockAttack or d.stun
+	Rx.Defs[name]=d
+	table.insert(Rx.Order,name)
 end
-local function emitter(parent,name,props)
-	local e=Instance.new("ParticleEmitter") e.Name=name
-	for k,v in props do e[k]=v end
-	e.Parent=parent return e
+--            stun = no input at all, lockAttack = no attacks (movement allowed afterwards), dur = total
+def("LightHit",  {stun=.24,dur=.32,dist=.55,moveDur=.12,anim="Hit",power=.85,hitstop=.03})
+def("HeavyHit",  {stun=.42,dur=.55,dist=1.5,moveDur=.20,anim="Hit",power=1.25,hitstop=.055})
+def("SideHit",   {stun=.28,dur=.38,dist=.75,moveDur=.14,yaw=.55,anim="Hit",power=1.0,hitstop=.035})
+def("RearHit",   {stun=.32,dur=.42,dist=1.0,moveDur=.16,yaw=0,anim="Hit",power=1.1,hitstop=.04,dirScale=1})
+def("Stagger",   {stun=.60,dur=.78,dist=1.1,moveDur=.24,anim="Break",power=1.0,hitstop=.05})
+def("Knockback", {stun=.62,dur=.80,dist=5.2,moveDur=.34,anim="Hit",power=1.45,hitstop=.06})
+def("Launch",    {stun=.95,dur=1.15,dist=1.9,moveDur=.40,lift=5.6,yaw=-pi*.5,anim="Break",power=1.3,hitstop=.05})
+def("Knockdown", {stun=1.30,dur=1.70,dist=4.4,moveDur=.32,anim="Break",power=1.6,hitstop=.075,invuln=.55,chain="Recovery"})
+def("GuardBreak",{stun=.85,dur=1.05,dist=1.3,moveDur=.22,anim="Break",power=1.4,hitstop=.07})
+def("GuardHit",  {stun=.10,dur=.18,dist=.45,moveDur=.10,anim="Hit",power=.5,hitstop=.04,lockAttack=.10})
+def("Parried",   {stun=.45,dur=.60,dist=.9,moveDur=.18,anim="Break",power=1.1,hitstop=.09})
+-- Authored get-up chained after Knockdown (rework v2). Controlled rise, brief invulnerability.
+def("Recovery",  {stun=.30,dur=.55,dist=0,moveDur=.10,anim="Recover",power=.6,hitstop=0,invuln=.25,lockAttack=.30})
+
+Rx.Ids={}
+for i,n in Rx.Order do Rx.Ids[n]=i end
+
+-- ctx: angle (0=attacker in front .. 180=behind, degrees), side (+1/-1), guarding,
+--      airborne, poiseBroken, down (already knocked down)
+function Rx.select(hint,ctx)
+	if ctx.parrying then return "Parried" end
+	if ctx.guarding then
+		if hint=="Knockdown" or hint=="Heavy" or hint=="Knockback" or ctx.poiseBroken then return "GuardBreak" end
+		return "GuardHit"
+	end
+	if ctx.airborne or hint=="Launch" then return "Launch" end
+	if hint=="Knockdown" then return "Knockdown" end
+	if hint=="Knockback" then return "Knockback" end
+	if hint=="Stagger" or ctx.poiseBroken then return "Stagger" end
+	local a=ctx.angle or 0
+	if a>135 then return "RearHit" end
+	if a>60 then return "SideHit" end
+	if hint=="Heavy" then return "HeavyHit" end
+	return "LightHit"
 end
 
-function A.start(level) -- level: 0 low, 1 medium, 2 high
-	level=level or 2
-	if conn then return end
-	fx("ColorCorrectionEffect","OF_Grade",{Saturation=-.14,Contrast=.14,Brightness=-.02,TintColor=Color3.fromRGB(232,218,255)})
-	fx("BloomEffect","OF_Bloom",{Intensity=.32,Size=18,Threshold=1.7,Enabled=level>=1})
-	fx("DepthOfFieldEffect","OF_DoF",{FarIntensity=.16,NearIntensity=0,FocusDistance=60,InFocusRadius=90,Enabled=level>=2})
-	fx("SunRaysEffect","OF_Rays",{Intensity=.04,Spread=.6,Enabled=level>=1})
-	folder=Instance.new("Folder") folder.Name="OF_Atmosphere" folder.Parent=workspace
-	local anchor=Instance.new("Part") anchor.Name="Drift" anchor.Anchored=true anchor.CanCollide=false anchor.CanQuery=false anchor.CanTouch=false
-	anchor.Transparency=1 anchor.Size=V(90,1,90) anchor.Parent=folder
-	local rate=({6,14,22})[level+1]
-	emitter(anchor,"Petals",{Texture=Pal.Texture.Sparkle,Rate=rate,Lifetime=NumberRange.new(6,10),Speed=NumberRange.new(.5,2),
-		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(30,30),Acceleration=V(2.2,-1.2,.6),Drag=.6,
-		Color=Pal.ramp(Pal.Leaf,Pal.LeafDark),LightEmission=.05,LightInfluence=.9,Size=NS({NK(0,.22),NK(1,.2)}),
-		Transparency=NS({NK(0,1),NK(.1,.1),NK(.9,.2),NK(1,1)}),RotSpeed=NumberRange.new(-80,80),Rotation=NumberRange.new(0,360),LockedToPart=false})
-	emitter(anchor,"Wisps",{Texture=Pal.Texture.Sparkle,Rate=rate*.5,Lifetime=NumberRange.new(5,9),Speed=NumberRange.new(.2,1),
-		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(60,60),Acceleration=V(0,.35,0),Drag=.8,
-		Color=Pal.ramp(Pal.VioletBright,Pal.Violet),LightEmission=.8,LightInfluence=0,Size=NS({NK(0,.0),NK(.5,.35),NK(1,0)}),
-		Transparency=NS({NK(0,1),NK(.3,.35),NK(1,1)}),LockedToPart=false})
-	local function reg(p) if p:IsA("BasePart") then
-		-- pivot at the visual base: vertical extent differs for rotated cylinders (long axis X) vs balls
-		local vertical=if p.Shape==Enum.PartType.Cylinder then p.Size.X else p.Size.Y
-		sway[p]={origin=p.CFrame,base=p.Position-Vector3.yAxis*(vertical*.5),phase=(p.Position.X*.13+p.Position.Z*.07)%6.28,amp=if p.Shape==Enum.PartType.Ball then .02 else .035}
-	end end
-	for _,p in Tags:GetTagged("OF_Sway") do reg(p) end
-	local c1=Tags:GetInstanceAddedSignal("OF_Sway"):Connect(reg)
-	local c2=Tags:GetInstanceRemovedSignal("OF_Sway"):Connect(function(p) sway[p]=nil end)
-	local function regF(p) float[p]=p:GetAttribute("a") and {cx=p:GetAttribute("cx"),cy=p:GetAttribute("cy"),cz=p:GetAttribute("cz"),r=p:GetAttribute("r"),a=p:GetAttribute("a"),k=p:GetAttribute("k"),spin=p.CFrame.Rotation} end
-	for _,p in Tags:GetTagged("OF_Float") do regF(p) end
-	local c3=Tags:GetInstanceAddedSignal("OF_Float"):Connect(regF)
-	local c4=Tags:GetInstanceRemovedSignal("OF_Float"):Connect(function(p) float[p]=nil end)
-	local frame,list=0,{}
-	local c5=RS.RenderStepped:Connect(function(dt)
-		local cam=workspace.CurrentCamera
-		if not cam then return end
-		local cp=cam.CFrame.Position
-		anchor.CFrame=CF(cp+V(0,28,0)+cam.CFrame.LookVector*V(30,0,30))
-		frame+=1
-		local t=os.clock()
-		for p,f in float do
-			if p.Parent then
-				local a=f.a+t*.18*f.k
-				p.CFrame=CF(f.cx+math.cos(a)*f.r,f.cy+math.sin(t*.7+f.a*3)*1.1,f.cz+math.sin(a)*f.r)*f.spin*CFrame.Angles(0,t*.4*f.k,0)
-			end
-		end
-		if frame%2==0 then
-			table.clear(list)
-			for p,s in sway do
-				if p.Parent and (s.origin.Position-cp).Magnitude<SWAY_RANGE then
-					list[#list+1]=p
-					if #list>=SWAY_MAX then break end
-				end
-			end
-			local gust=.6+.4*math.sin(t*.37)
-			for _,p in list do
-				local s=sway[p]
-				local ang=math.sin(t*1.1+s.phase)*s.amp*gust
-				local rot=CFrame.Angles(ang,0,ang*.6)
-				p.CFrame=CF(s.base)*rot*CF(-s.base)*s.origin
-			end
-		end
-	end)
-	conn={c1,c2,c3,c4,c5}
+local shapes=Routes.Shapes
+-- Sample at time t (seconds since reaction start).
+-- returns pushSpeed (studs/s along push direction), yawRate (rad/s), launchV (nonzero only
+-- on the first tick), active(bool)
+function Rx.sample(name,t,h,power,side)
+	local d=Rx.Defs[name]
+	if not d then return 0,0,0,false end
+	if t<0 or t>=d.dur then return 0,0,0,false end
+	local speed,yaw,lv=0,0,0
+	if d.dist>0 and t<d.moveDur then
+		local u=t/d.moveDur
+		speed=d.dist*(power or 1)/d.moveDur*shapes[d.shape](u)
+		if d.yaw~=0 then yaw=d.yaw*(side or 1)/d.moveDur*shapes.bell(u) end
+	end
+	if d.launchV>0 and t<h then lv=d.launchV end
+	return speed,yaw,lv,true
 end
-function A.stop()
-	if not conn then return end
-	for _,c in conn do c:Disconnect() end
-	conn=nil
-	for p,s in sway do if p.Parent then p.CFrame=s.origin end end
-	table.clear(sway) table.clear(float)
-	if folder then folder:Destroy() folder=nil end
-	for _,n in {"OF_Grade","OF_Bloom","OF_DoF","OF_Rays"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+function Rx.stunned(name,t)
+	local d=Rx.Defs[name]
+	return d~=nil and t<d.stun
 end
-return A
+function Rx.attackLocked(name,t)
+	local d=Rx.Defs[name]
+	return d~=nil and t<d.lockAttack
+end
+
+-- Poise: damage accumulates, decays after 2s without hits. Returns new poise, broken.
+function Rx.poise(current,add,limit)
+	local p=current+add
+	if p>=limit then return 0,true end
+	return p,false
+end
+return Rx
 
 end,
-["ReplicatedStorage/OneFrame/World/Layout"]=function(script,require)
--- ONE FRAME | World layout. PURE DATA + MATH (no Instances) so it can be validated headlessly.
--- +Z is "north". The existing training lab occupies x[-50,50] z[-140,22] and is preserved untouched;
--- the world grows around it. Composition: spawn in the shrine sanctuary, a stone road leading
--- south to the training yard, a river + bridge to the temple on the far hill, village east,
--- ruined arena west, bamboo + sakura groves, a mountain ring that frames everything.
-local L={}
-L.Seed=20260101
-L.Half=256            -- terrain covers [-Half,Half]^2
-L.Step=4              -- terrain column width (voxel size)
-L.BaseY=1             -- matches the lab floor top
-L.Lab={x0=-50,x1=50,z0=-140,z1=22}
+["ReplicatedStorage/OneFrame/Route/Routes"]=function(script,require)
+-- ONE FRAME | Authored combat routes.
+-- Pure data + pure functions (numbers only, no Roblox types) so the exact same
+-- code runs in the server simulation, the client prediction and the headless tests.
+--
+-- A route = one authored action. Phases map 1:1 onto Motion.Moves[anim].t:
+--   t[1] anticipation/load, t[2] strike (hitbox lives here), t[3] follow-through, t[4] recovery.
+-- Times below are SECONDS FROM ATTACK START unless noted.
+local Motion=require(script.Parent.Parent.Motion)
+local R={Routes={},Intents={},IntentIds={}}
 
-local function smooth(a,b,x) local t=math.clamp((x-a)/(b-a),0,1) return t*t*(3-2*t) end
-L.smooth=smooth
+local base=#Motion.AttackOrder
+R.IntentBase=base
+for i,name in {"Light","Strong"} do R.Intents[i]=name R.IntentIds[name]=base+i end
+R.IntentCount=#R.Intents
 
--- deterministic PRNG (no dependence on Roblox Random so headless == in-game)
-function L.rng(seed)
-	local s=seed%2147483647
-	if s<=0 then s+=2147483646 end
-	local r={}
-	function r.next() s=(s*48271)%2147483647 return s/2147483647 end
-	function r.range(a,b) return a+(b-a)*r.next() end
-	function r.int(a,b) return math.floor(r.range(a,b+1)) end
-	return r
+R.BufferLead=.10        -- seconds before a window opens during which input is remembered (v2: real dead-zone)
+R.BufferHold=.40        -- hard cap a remembered input stays alive
+R.DashCancelFrom=.0     -- per-route override below
+R.MinRepeat=.10         -- global minimum spacing between two route starts
+R.DashWindow=.50        -- seconds after a dash start in which Light becomes a Dash Attack
+R.CounterWindow=.80     -- seconds a successful parry opens the counter route
+
+-- helpers ------------------------------------------------------------------------
+local function def(name,spec)
+	local m=Motion.Moves[name]
+	assert(m,"route "..name.." has no Motion move")
+	spec.name=name
+	spec.anim=spec.anim or name
+	local t=m.t
+	local strikeAt=t[1]
+	local strikeEnd=t[1]+t[2]
+	spec.t=t
+	spec.total=m.total
+	spec.strikeAt=strikeAt
+	spec.strikeEnd=strikeEnd
+	spec.impactAt=t[1]+t[2]*(m.contactAt or .5)
+	spec.followEnd=t[1]+t[2]+t[3]
+	spec.class=spec.class or "light"
+	-- Hitbox: active slice of the strike phase, as fractions of t[2].
+	local h=spec.hit
+	if h then
+		h.from=h.from or .12 h.to=h.to or .95
+		h.start=t[1]+t[2]*h.from h.finish=t[1]+t[2]*h.to
+		h.radius=h.radius or .55
+		h.reach=h.reach or 1
+	end
+	-- Follow-up windows.  from/to are seconds from attack start.
+	for _,f in spec.follow or {} do
+		f.from=f.from or spec.impactAt
+		f.to=f.to or spec.total
+	end
+	spec.dashCancel=spec.dashCancel or spec.followEnd
+	spec.cost=spec.cost or 0
+	R.Routes[name]=spec
+	return spec
 end
+R.def=def
 
--- Flat building zones: terrain is pulled to y inside (rx,rz) and blends over `blend` studs.
-L.Zones={
-	{name="Sanctuary",x=0,z=76,rx=46,rz=44,y=1,blend=26},
-	{name="Lab",x=0,z=-59,rx=62,rz=96,y=1,blend=30},
-	{name="Village",x=150,z=56,rx=44,rz=40,y=2,blend=24},
-	{name="Arena",x=-140,z=40,rx=40,rz=40,y=1,blend=24},
-	{name="Temple",x=0,z=226,rx=34,rz=26,y=12,blend=22},
-	{name="Ruins",x=120,z=-150,rx=26,rz=26,y=1,blend=18},
-	{name="Paddies",x=150,z=132,rx=48,rz=30,y=1.5,blend=18},
+-- Movement profile shapes. Each integrates to 1 over u in [0,1].
+local shapes={
+	burst=function(u) return 3*(1-u)^2 end,                 -- explosive start, decays
+	bell=function(u) return (math.pi/2)*math.sin(math.pi*u) end, -- smooth push
+	ramp=function(u) return 2*u end,                        -- accelerates into strike
+	flat=function(u) return 1 end,
 }
-L.Roads={ -- polylines of the stone road (width in studs)
-	{width=7,pts={{0,48},{0,30},{0,22}}},                                       -- sanctuary -> lab
-	{width=6,pts={{46,76},{90,70},{120,62},{150,56}}},                          -- sanctuary -> village
-	{width=6,pts={{-46,76},{-90,60},{-120,48},{-140,40}}},                      -- sanctuary -> arena
-	{width=6,pts={{22,112},{22,140},{22,170},{10,196},{0,210},{0,226}}},        -- sanctuary -> bridge -> temple
-}
-L.River={width=15,depth=4,pts={{-256,178},{-170,163},{-90,156},{-20,152},{50,152},{140,168},{256,160}}}
-L.Bridge={x=22,z=152,length=32,width=8} -- crosses river along z
+R.Shapes=shapes
 
-local function distSeg(px,pz,ax,az,bx,bz)
-	local dx,dz=bx-ax,bz-az
-	local t=math.clamp(((px-ax)*dx+(pz-az)*dz)/math.max(1e-6,dx*dx+dz*dz),0,1)
-	local qx,qz=ax+dx*t,az+dz*t
-	return math.sqrt((px-qx)^2+(pz-qz)^2),t
-end
-function L.distPoly(px,pz,pts)
-	local best=1e9
-	for i=1,#pts-1 do
-		local d=distSeg(px,pz,pts[i][1],pts[i][2],pts[i+1][1],pts[i+1][2])
-		if d<best then best=d end
-	end
-	return best
-end
-function L.riverDist(x,z) return L.distPoly(x,z,L.River.pts)-L.River.width*.5 end -- <0 inside water
-function L.roadDist(x,z)
-	local best=1e9
-	for _,r in L.Roads do best=math.min(best,L.distPoly(x,z,r.pts)-r.width*.5) end
-	return best
+-- ROUTES ---------------------------------------------------------------------------
+-- Light chain: Cross -> Reverse -> Diagonal -> Turn (finisher)
+def("Cross",{class="light",damage=9,poise=9,
+	hit={from=.10,to=.92,radius=.6},
+	move={from=.06,to=.24,distance=1.7,shape="burst",accel=420,brake=110},
+	rotate={assist=7.5,strike=.7,after=3.5,until_="strike"},
+	reaction="Light",
+	slash="FastHorizontal",
+	follow={
+		{go="Reverse",input="Light"},
+		{go="Overhead",input="Strong",from=.20},
+		{go="Thrust",input="Light",dir="forward",from=.20},
+		{go="Rising",input="Light",dir="back",from=.20},
+	},
+	dashCancel=.30})
+def("Reverse",{class="light",damage=10,poise=10,
+	hit={from=.10,to=.92,radius=.6},
+	move={from=.05,to=.25,distance=1.5,shape="burst",accel=420,brake=110},
+	rotate={assist=6.5,strike=.6,after=3.5},
+	reaction="Light",
+	slash="ComboMulti",
+	follow={
+		{go="Diagonal",input="Light"},
+		{go="Heavy",input="Strong",from=.22},
+		{go="Rising",input="Light",dir="back",from=.20},
+	},
+	dashCancel=.30})
+def("Diagonal",{class="light",damage=12,poise=14,
+	hit={from=.08,to=.95,radius=.7},
+	move={from=.06,to=.28,distance=2.1,shape="bell",accel=380,brake=100},
+	rotate={assist=6,strike=.5,after=3},
+	reaction="Stagger",
+	slash="Diagonal",
+	follow={
+		{go="Turn",input="Light",from=.24},
+		{go="Swing",input="Strong",from=.24},
+	},
+	dashCancel=.34})
+def("Turn",{class="finisher",damage=20,poise=40,
+	hit={from=.05,to=.95,radius=.95},
+	move={from=.10,to=.42,distance=1.2,shape="bell",accel=300,brake=100},
+	rotate={assist=4,strike=0,after=2.5,spin=true},
+	reaction="Knockback",
+	slash="Finisher",ground=true,
+	follow={},
+	dashCancel=.50})
+-- Heavy route
+def("Overhead",{class="heavy",damage=18,poise=30,stamina=14,
+	hit={from=.10,to=.90,radius=.7},
+	move={from=.10,to=.40,distance=2.0,shape="ramp",accel=300,brake=120},
+	rotate={assist=5,strike=.3,after=2.5},
+	reaction="Heavy",
+	slash="HeavyVertical",ground=true,charge=true,
+	follow={{go="Reverse",input="Light",from=.38}},
+	dashCancel=.55})
+def("Heavy",{class="heavy",damage=26,poise=45,stamina=22,
+	hit={from=.05,to=.95,radius=.85},
+	move={from=.34,to=.66,distance=2.4,shape="ramp",accel=300,brake=120},
+	rotate={assist=4.5,strike=.2,after=2},
+	reaction="Knockdown",
+	slash="Charged",ground=true,charge=true,
+	follow={{go="Swing",input="Strong",from=.55}},
+	dashCancel=.62})
+def("Swing",{class="finisher",damage=34,poise=70,stamina=26,
+	hit={from=.05,to=.95,radius=.95},
+	move={from=.28,to=.52,distance=2.6,shape="ramp",accel=300,brake=120},
+	rotate={assist=4,strike=.2,after=2},
+	reaction="Knockdown",
+	slash="Finisher",ground=true,charge=true,
+	follow={},
+	dashCancel=.70})
+-- Directional / launcher / thrust
+def("Thrust",{class="light",damage=11,poise=12,
+	hit={from=.05,to=.95,radius=.45,reach=1.08},
+	move={from=.05,to=.20,distance=2.6,shape="burst",accel=520,brake=140},
+	rotate={assist=8,strike=.4,after=3},
+	reaction="Stagger",
+	slash="Thrust",
+	follow={{go="Reverse",input="Light",from=.22},{go="Lunge",input="Strong",from=.22}},
+	dashCancel=.26})
+def("Rising",{class="launcher",damage=13,poise=22,
+	hit={from=.08,to=.95,radius=.65},
+	move={from=.08,to=.30,distance=1.1,shape="burst",accel=380,brake=100},
+	rotate={assist=6,strike=.5,after=3},
+	reaction="Launch",
+	slash="Diagonal",
+	follow={{go="Aerial",input="Light",from=.28,air=true}},
+	dashCancel=.40})
+def("Aerial",{class="light",damage=12,poise=16,air=true,
+	hit={from=.08,to=.95,radius=.7},
+	move={from=.0,to=.2,distance=1.2,shape="bell",accel=300,brake=60},
+	rotate={assist=7,strike=.8,after=3},
+	reaction="Launch",
+	slash="Aerial",
+	follow={{go="Aerial",input="Light",from=.32,air=true},{go="Plunge",input="Strong",from=.30,air=true}},
+	dashCancel=.40})
+-- Aerial finisher: air-to-ground slam (rework v2)
+def("Plunge",{class="finisher",damage=24,poise=55,stamina=18,air=true,
+	hit={from=.10,to=.90,radius=.8},
+	move={from=.05,to=.30,distance=1.6,shape="ramp",accel=300,brake=120},
+	rotate={assist=5,strike=.3,after=2.5},
+	reaction="Knockdown",
+	slash="Plunge",ground=true,
+	follow={},
+	dashCancel=.55})
+-- Dash attack
+def("Lunge",{class="dash",damage=15,poise=20,stamina=10,
+	hit={from=.05,to=.95,radius=.55,reach=1.06},
+	move={from=.0,to=.30,distance=7.0,shape="ramp",accel=900,brake=160},
+	rotate={assist=1.5,strike=.3,after=2.5},
+	reaction="Knockback",
+	slash="Thrust",ground=false,
+	follow={{go="Reverse",input="Light",from=.30}},
+	dashCancel=.46})
+-- Defensive
+def("Block",{class="guard",stamina=0,guard=true,
+	move={from=0,to=.1,distance=0,shape="flat",accel=60,brake=60},
+	rotate={assist=6,strike=6,after=6},
+	follow={{go="Parry",input="Parry",from=0,to=.2}},
+	dashCancel=.0})
+def("Parry",{class="parry",stamina=8,
+	parry={from=.052,to=.135},                   -- precise parry window (seconds from start)
+	move={from=0,to=.1,distance=0,shape="flat",accel=60,brake=60},
+	rotate={assist=6,strike=2,after=2},
+	follow={
+		{go="Riposte",input="Light",from=.135,needs="counter"},
+		{go="Riposte",input="Strong",from=.135,needs="counter"},
+	},
+	dashCancel=.135})
+def("Riposte",{class="counter",damage=22,poise=45,
+	hit={from=.05,to=.95,radius=.7,reach=1.05},
+	move={from=.06,to=.26,distance=2.6,shape="burst",accel=520,brake=130},
+	rotate={assist=9,strike=.6,after=3},
+	reaction="Knockback",
+	slash="Finisher",
+	follow={{go="Reverse",input="Light",from=.30},{go="Turn",input="Strong",from=.34}},
+	dashCancel=.35})
+-- Studio-only legacy studies stay reachable from idle with direct keys; no hitbox.
+for _,n in {"Draw","Sheathe","Blocked","Miss","Hit","Break","Interrupt","Feint","Clash","DrawQuick","DrawCombat","DrawSlow","SheatheSlow","SheathePostCombat","Chiburi","Recover"} do
+	def(n,{class="util",follow={},dashCancel=Motion.Moves[n].total})
 end
 
-local function natural(x,z)
-	local r=math.sqrt(x*x+z*z)
-	-- domain warp bends ridgelines so hills never read as a uniform ring
-	local wx=math.noise(x/92+11.3,z/92,L.Seed*.001)*20
-	local wz=math.noise(x/92,z/92+5.7,L.Seed*.001)*20
-	local X,Z=x+wx,z+wz
-	-- multi-octave rolling countryside
-	local rolling=math.noise(X/64,Z/64,L.Seed*.001)*4.6
-		+math.noise(X/27,Z/27,7.3)*1.7
-		+math.noise(X/13,Z/13,3.1)*.55
-	-- mountain ring framing the play space, varied by a ridged mask
-	local ring=smooth(170,300,r)
-	local ridge=math.noise(X/78,Z/78,3.1)+.55
-	local mountain=ring*(62+95*math.clamp(ridge,0,1.7))
-	-- a dominant north-east range behind the temple for a strong silhouette
-	local ne=smooth(0,1,(x+z)/360)*smooth(120,260,r)
-	local rangeNE=ne*42*(0.6+0.4*math.noise(X/50,Z/50,9.2))
-	-- a soft dry valley to the south-west breaks the bowl symmetry
-	local valley=math.exp(-((x+150)^2+(z+40)^2)/9000)*-6
-	return L.BaseY+rolling+mountain+rangeNE+valley
+-- QUERIES --------------------------------------------------------------------------
+-- Map a request id to a route name. ctx is plain numbers/booleans:
+--   current (route name or nil), grounded, sprint, dashAge (seconds since dash start or nil),
+--   fwd/side (move input relative to facing, -1..1), counter (bool)
+-- Returns routeName, input ("Light"/"Strong"/nil)
+local function relative(mx,mz,yaw)
+	-- Facing in this project: LookVector=(-sin yaw,0,-cos yaw), RightVector=(cos yaw,0,-sin yaw)
+	local s,c=math.sin(yaw),math.cos(yaw)
+	return mx*(-s)+mz*(-c), mx*c+mz*(-s)
 end
-function L.height(x,z)
-	local h=natural(x,z)
-	for _,zn in L.Zones do
-		local dx=math.max(0,math.abs(x-zn.x)-zn.rx)
-		local dz=math.max(0,math.abs(z-zn.z)-zn.rz)
-		local d=math.sqrt(dx*dx+dz*dz)
-		local w=1-smooth(0,zn.blend,d)
-		if w>0 then h=h+(zn.y-h)*w end
-	end
-	-- still-pond pad: flatten a small disc so the water surface sits level
-	local pd=math.sqrt((x+64)^2+(z-112)^2)
-	if pd<20 then h=h+(1-h)*(1-smooth(12,20,pd)) end
-	local rd=L.riverDist(x,z)
-	if rd<14 then
-		-- carve a bank down to river bed, steeper near the water
-		local bank=1-smooth(0,14,rd)
-		local bed=L.BaseY-L.River.depth
-		h=h+(math.min(h,bed+ (math.max(rd,0)*.28)) -h)*bank
-	end
-	return h
-end
-function L.slope(x,z)
-	local s=2
-	local hx=(L.height(x+s,z)-L.height(x-s,z))/(2*s)
-	local hz=(L.height(x,z+s)-L.height(x,z-s))/(2*s)
-	return math.sqrt(hx*hx+hz*hz)
-end
-function L.inLab(x,z,pad) pad=pad or 0 local b=L.Lab return x>=b.x0-pad and x<=b.x1+pad and z>=b.z0-pad and z<=b.z1+pad end
-function L.inZone(name,x,z)
-	for _,zn in L.Zones do if zn.name==name then return math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz end end
-	return false
-end
+R.relative=relative
 
--- ===== authored placement lists =====
-function L.generate()
-	local rng=L.rng(L.Seed)
-	local W={torii={},lanterns={},houses={},bamboo={},sakura={},pillars={},dummies={},anomalies={},rocks={},props={},
-		shrine={x=0,z=100,w=22,d=14,facing=0},spawn={x=0,z=62},
-		sanctuary={x=0,z=78,w=84,d=76},pagoda={x=0,z=228}}
-	-- torii: entrance gate to the sanctuary, a second processional gate, one at the temple stairs
-	W.torii[#W.torii+1]={x=0,z=44,scale=1.15}
-	W.torii[#W.torii+1]={x=0,z=64,scale=1}
-	W.torii[#W.torii+1]={x=0,z=206,scale=1.2}
-	W.torii[#W.torii+1]={x=102,z=66,scale=.9}
-	-- lantern lines along the roads (every ~14 studs, alternating sides). Only a subset get lights.
-	for ri,rd in L.Roads do
-		local pts=rd.pts
-		local acc=0
-		for i=1,#pts-1 do
-			local ax,az,bx,bz=pts[i][1],pts[i][2],pts[i+1][1],pts[i+1][2]
-			local len=math.sqrt((bx-ax)^2+(bz-az)^2)
-			local dx,dz=(bx-ax)/len,(bz-az)/len
-			local t=0
-			while t<len do
-				if acc>=14 then
-					acc=0
-					local side=(#W.lanterns%2==0) and 1 or -1
-					local px=ax+dx*t+(-dz)*side*(rd.width*.5+1.6)
-					local pz=az+dz*t+(dx)*side*(rd.width*.5+1.6)
-					if not L.inLab(px,pz,2) and L.riverDist(px,pz)>3 then
-						W.lanterns[#W.lanterns+1]={x=px,z=pz,lit=(#W.lanterns%3==0)}
-					end
+function R.resolve(id,ctx)
+	if id>base then
+		local input=R.Intents[id-base]
+		if not input then return nil end
+		local cur=ctx.current and R.Routes[ctx.current]
+		-- 1) explicit follow edges from the current route that match the held direction
+		if cur then
+			local fwd=ctx.fwd or 0
+			local best
+			for _,f in cur.follow do
+				if f.input==input then
+					local ok=true
+					if f.dir=="forward" then ok=fwd>.55 elseif f.dir=="back" then ok=fwd<-.55 end
+					if f.air and ctx.grounded then ok=false end
+					if f.needs=="counter" and not ctx.counter then ok=false end
+					if ok and (not best or f.dir) then best=f end
 				end
-				t+=2 acc+=2
 			end
+			if best then return best.go,input,best end
+			return nil,input
+		end
+		-- 2) openers
+		if input=="Light" then
+			if not ctx.grounded then return "Aerial",input end
+			if ctx.counter and ctx.recentParry then return "Riposte",input end
+			if ctx.dashAge and ctx.dashAge<=R.DashWindow then return "Lunge",input end
+			if ctx.sprint then return "Lunge",input end
+			local fwd=ctx.fwd or 0
+			if fwd<-.55 then return "Rising",input end
+			return "Cross",input
+		else
+			if not ctx.grounded then return "Plunge",input end
+			if ctx.counter and ctx.recentParry then return "Riposte",input end
+			if ctx.dashAge and ctx.dashAge<=R.DashWindow then return "Heavy",input end
+			return "Overhead",input
 		end
 	end
-	-- sanctuary courtyard lanterns (ring), lit
-	for i=1,8 do
-		local a=i/8*math.pi*2
-		W.lanterns[#W.lanterns+1]={x=math.cos(a)*30,z=78+math.sin(a)*28,lit=true,courtyard=true}
-	end
-	-- village: houses on a loose ring around a well, facing centre
-	local vc=L.Zones[3]
-	for i=1,7 do
-		local a=i/7*math.pi*2+rng.range(-.15,.15)
-		local rr=rng.range(18,28)
-		W.houses[#W.houses+1]={x=vc.x+math.cos(a)*rr,z=vc.z+math.sin(a)*rr*.85,yaw=a+math.pi,w=rng.range(9,13),d=rng.range(8,11)}
-	end
-	-- arena: ring of broken pillars + dummies
-	local ac=L.Zones[4]
-	for i=1,12 do
-		local a=i/12*math.pi*2
-		W.pillars[#W.pillars+1]={x=ac.x+math.cos(a)*27,z=ac.z+math.sin(a)*27,h=rng.range(5,17),broken=rng.next()<.55,lean=rng.range(-.12,.12)}
-	end
-	for i=1,3 do
-		local a=i/3*math.pi*2+.5
-		W.dummies[#W.dummies+1]={name="Arena"..i,x=ac.x+math.cos(a)*11,z=ac.z+math.sin(a)*11,faceX=ac.x,faceZ=ac.z}
-	end
-	-- ruins field (southeast): scattered but clustered fallen pillars
-	local rc=L.Zones[6]
-	for i=1,9 do
-		W.pillars[#W.pillars+1]={x=rc.x+rng.range(-20,20),z=rc.z+rng.range(-20,20),h=rng.range(3,10),broken=true,lean=rng.range(-.3,.3)}
-	end
-	-- bamboo groves: dense stalks, rejection sampled inside discs, clear of roads/river/lab/zones
-	local function clear(x,z,pad)
-		if math.abs(x)>L.Half-8 or math.abs(z)>L.Half-8 then return false end
-		if L.inLab(x,z,6) then return false end
-		if L.riverDist(x,z)<(pad or 6) then return false end
-		if L.roadDist(x,z)<4 then return false end
-		for _,zn in L.Zones do
-			if math.abs(x-zn.x)<zn.rx+4 and math.abs(z-zn.z)<zn.rz+4 then return false end
-		end
-		return L.slope(x,z)<.7
-	end
-	L.clear=clear
-	local groves={{-120,-110,50,110},{-190,110,40,60},{170,-70,36,70}}
-	for _,g in groves do
-		local placed,tries=0,0
-		while placed<g[4] and tries<g[4]*12 do
-			tries+=1
-			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*g[3]
-			local x,z=g[1]+math.cos(a)*rr,g[2]+math.sin(a)*rr
-			if clear(x,z) then W.bamboo[#W.bamboo+1]={x=x,z=z,h=rng.range(22,34),lean=rng.range(-.07,.07)} placed+=1 end
-		end
-	end
-	-- sakura: avenue lining the sanctuary->lab road plus groves by the river
-	for i=0,5 do
-		for _,side in {-1,1} do
-			local x,z=side*13,24+i*5
-			if i>=0 and not L.inLab(x,z,0) then W.sakura[#W.sakura+1]={x=x,z=z+10,s=rng.range(.9,1.2)} end
-		end
-	end
-	for _,c in {{-70,128,30},{105,138,28},{-30,190,22}} do
-		local placed,tries=0,0
-		while placed<9 and tries<200 do
-			tries+=1
-			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*c[3]
-			local x,z=c[1]+math.cos(a)*rr,c[2]+math.sin(a)*rr
-			if clear(x,z,10) then W.sakura[#W.sakura+1]={x=x,z=z,s=rng.range(.8,1.5)} placed+=1 end
-		end
-	end
-	-- rocks near river & arena for visual breakup
-	for i=1,28 do
-		local x,z=rng.range(-230,230),rng.range(-230,230)
-		if clear(x,z,3) then W.rocks[#W.rocks+1]={x=x,z=z,s=rng.range(2,7),yaw=rng.range(0,6.28)} end
-	end
-	-- destructible props (urns/crates) near the village, ruins and arena. Breakable by routes.
-	local function propsAround(zn,count,rmin,rmax,kind)
-		local placed,tries=0,0
-		while placed<count and tries<count*30 do
-			tries+=1
-			local a,rr=rng.range(0,6.283),rng.range(rmin,rmax)
-			local x,z=zn.x+math.cos(a)*rr,zn.z+math.sin(a)*rr
-			local ok=clear(x,z,4) or (math.abs(x-zn.x)<zn.rx and math.abs(z-zn.z)<zn.rz and L.riverDist(x,z)>4 and L.roadDist(x,z)>2.5)
-			if ok then
-				for _,h in W.houses do if (h.x-x)^2+(h.z-z)^2<(math.max(h.w,h.d)*.5+3)^2 then ok=false end end
-				for _,pl in W.pillars do if (pl.x-x)^2+(pl.z-z)^2<16 then ok=false end end
-			end
-			if ok then W.props[#W.props+1]={x=x,z=z,kind=(placed%2==0) and "Urn" or "Crate",yaw=rng.range(0,6.28)} placed+=1 end
-		end
-	end
-	propsAround(L.Zones[3],9,10,34)
-	propsAround(L.Zones[6],6,8,24)
-	propsAround(L.Zones[4],5,32,38)
-	-- magical anomalies: floating shard rings (client animates)
-	W.anomalies[#W.anomalies+1]={x=ac.x,z=ac.z,y=34,r=14,n=9,kind="Arena"}
-	W.anomalies[#W.anomalies+1]={x=0,z=226,y=50,r=18,n=11,kind="Temple"}
-	W.anomalies[#W.anomalies+1]={x=120,z=-150,y=22,r=10,n=7,kind="Ruins"}
-	-- ===== v3: richer authored environment (paddies, pond, stairs, maples, mixed forest, well) =====
-	W.paddies={}
-	for _,pc in {{118,118},{152,130},{184,116},{138,152}} do
-		if L.riverDist(pc[1],pc[2])>3 and not L.inLab(pc[1],pc[2],4) then
-			W.paddies[#W.paddies+1]={x=pc[1],z=pc[2],w=rng.range(16,22),d=rng.range(12,16),yaw=rng.range(-.2,.2)}
-		end
-	end
-	W.pond={x=-64,z=112,r=15}
-	W.stairs={{x=0,z=200,steps=8,dir=1,y0=L.height(0,200),y1=L.height(0,224)}}
-	local vc2=L.Zones[3]
-	W.well={x=vc2.x,z=vc2.z}
-	for i=1,3 do W.torii[#W.torii+1]={x=6,z=150+i*16,scale=.85} end
-	W.maples={}
-	for _,c in {{-180,90,26},{-110,70,20},{170,-110,22}} do
-		local placed,tries=0,0
-		while placed<8 and tries<220 do
-			tries+=1
-			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*c[3]
-			local x,z=c[1]+math.cos(a)*rr,c[2]+math.sin(a)*rr
-			if clear(x,z,9) then W.maples[#W.maples+1]={x=x,z=z,s=rng.range(.9,1.5)} placed+=1 end
-		end
-	end
-	-- mixed forest: Poisson-disc spacing, density rises with elevation (no uniform scatter)
-	W.forest={}
-	local cell=18
-	local grid={}
-	local function farEnough(x,z,minD)
-		local gx,gz=math.floor(x/cell),math.floor(z/cell)
-		for ix=gx-1,gx+1 do for iz=gz-1,gz+1 do
-			local b=grid[ix..","..iz]
-			if b then for _,q in b do if (q[1]-x)^2+(q[2]-z)^2<minD*minD then return false end end end
-		end end
-		return true
-	end
-	local function occupy(x,z)
-		local k=math.floor(x/cell)..","..math.floor(z/cell)
-		grid[k]=grid[k] or {}
-		table.insert(grid[k],{x,z})
-	end
-	local kinds={"pine","pine","maple","oak"}
-	local placed,tries=0,0
-	while placed<150 and tries<4200 do
-		tries+=1
-		local x,z=rng.range(-238,238),rng.range(-238,238)
-		if clear(x,z,7) and farEnough(x,z,11) then
-			local density=math.clamp((L.height(x,z)-2)/30,0.25,1)
-			if rng.next()<density then
-				W.forest[#W.forest+1]={x=x,z=z,kind=kinds[rng.int(1,4)],s=rng.range(.8,1.6)}
-				occupy(x,z) placed+=1
-			end
-		end
-	end
-	return W
+	return Motion.AttackOrder[id],nil
 end
 
--- ===== validation (headless) =====
-function L.validate(W)
-	local errs={}
-	local function err(s) errs[#errs+1]=s end
-	local function inBounds(x,z) return math.abs(x)<=L.Half-2 and math.abs(z)<=L.Half-2 end
-	local function chk(kind,list,riverPad)
-		for i,o in list do
-			if not inBounds(o.x,o.z) then err(kind..i.." out of bounds") end
-			if L.inLab(o.x,o.z,0) then err(kind..i.." inside lab") end
-			if L.riverDist(o.x,o.z)<(riverPad or 2) and kind~="bridge" then err(kind..i.." in river") end
-		end
+-- Can `name` begin right now?  elapsed is seconds since current route start.
+-- Returns ok, bufferable.  bufferable=true means "not yet, but remember it".
+function R.canStart(current,elapsed,name,edge,ctx)
+	local to=R.Routes[name]
+	if not to then return false,false end
+	if not current then
+		-- from idle: nothing blocks except global cooldown (handled by caller)
+		return true,false
 	end
-	chk("torii",W.torii) chk("house",W.houses,4) chk("pillar",W.pillars) chk("bamboo",W.bamboo,4)
-	chk("sakura",W.sakura,4) chk("dummy",W.dummies) chk("prop",W.props,3)
-	if #W.props<12 then err("too few destructible props: "..#W.props) end
-	for i,o in W.lanterns do if not inBounds(o.x,o.z) then err("lantern"..i.." oob") end end
-	-- houses: slope and spacing
-	for i,h in W.houses do
-		if L.slope(h.x,h.z)>.35 then err("house"..i.." on steep ground "..L.slope(h.x,h.z)) end
-		for j=i+1,#W.houses do
-			local o=W.houses[j]
-			if math.sqrt((h.x-o.x)^2+(h.z-o.z)^2)<(h.w+o.w)*.5+2 then err("house overlap "..i.."/"..j) end
-		end
+	local cur=R.Routes[current]
+	if elapsed>=cur.total then return true,false end
+	-- explicit edge (from resolve) or legacy name match in follow list
+	local e=edge
+	if not e then
+		for _,f in cur.follow do if f.go==name then e=f break end end
 	end
-	-- sanctuary must contain spawn and shrine; must not intersect lab
-	local s=W.sanctuary
-	if math.abs(W.spawn.x-s.x)>s.w*.5 or math.abs(W.spawn.z-s.z)>s.d*.5 then err("spawn outside sanctuary") end
-	if L.inLab(s.x,s.z-s.d*.5,0) then err("sanctuary overlaps lab") end
-	-- bridge crosses the river and its ends are on land
-	local b=L.Bridge
-	if L.riverDist(b.x,b.z)>-1 then err("bridge centre not over water") end
-	if L.riverDist(b.x,b.z-b.length*.5-2)<1 or L.riverDist(b.x,b.z+b.length*.5+2)<1 then err("bridge ends in water") end
-	-- every road ends connect to something (distance to a zone)
-	for i,rd in L.Roads do
-		local e=rd.pts[#rd.pts]
-		local ok=false
-		for _,zn in L.Zones do if math.abs(e[1]-zn.x)<=zn.rx+2 and math.abs(e[2]-zn.z)<=zn.rz+2 then ok=true end end
-		if not ok then err("road"..i.." dead-ends") end
+	if e then
+		if e.needs=="counter" and not ctx.counter then return false,false end
+		if elapsed>=e.from and elapsed<=e.to then return true,false end
+		if elapsed<e.from and e.from-elapsed<=R.BufferLead then return false,true end
+		return false,false
 	end
-	-- flat zones really are flat at centre; mountains rise at the rim
-	for _,zn in L.Zones do
-		if math.abs(L.height(zn.x,zn.z)-zn.y)>.01 then err(zn.name.." not flat") end
+	-- Defensive cancels out of recovery only (never out of anticipation/strike).
+	if (name=="Block" or name=="Parry") and elapsed>=cur.followEnd and elapsed<cur.total then
+		return true,false
 	end
-	if L.height(L.Half,L.Half)<40 then err("no mountain wall at rim") end
-	-- v3 content checks (additive; existing invariants above are unchanged)
-	for i,o in W.paddies or {} do
-		if not inBounds(o.x,o.z) then err("paddy"..i.." oob") end
-		if L.inLab(o.x,o.z,0) then err("paddy"..i.." in lab") end
-		if L.riverDist(o.x,o.z)<2 then err("paddy"..i.." in river") end
-	end
-	for i,o in W.maples or {} do
-		if not inBounds(o.x,o.z) then err("maple"..i.." oob") end
-		if L.inLab(o.x,o.z,0) then err("maple"..i.." in lab") end
-		if L.riverDist(o.x,o.z)<4 then err("maple"..i.." in river") end
-	end
-	for i,o in W.forest or {} do
-		if not inBounds(o.x,o.z) then err("forest"..i.." oob") end
-		if L.inLab(o.x,o.z,0) then err("forest"..i.." in lab") end
-		if L.riverDist(o.x,o.z)<4 then err("forest"..i.." in river") end
-	end
-	if W.pond and (math.abs(W.pond.x)>L.Half-2 or math.abs(W.pond.z)>L.Half-2) then err("pond oob") end
-	return errs
+	return false,false
 end
-return L
+
+function R.canDash(current,elapsed)
+	if not current then return true end
+	local cur=R.Routes[current]
+	if not cur then return true end
+	return elapsed>=cur.total or elapsed>=cur.dashCancel and elapsed>=cur.followEnd
+end
+
+-- Movement: returns speed along facing (studs/s), accel, brake for the current time.
+function R.movement(name,elapsed)
+	local r=R.Routes[name]
+	local m=r and r.move
+	if not m or m.distance==0 then return nil end
+	local dur=m.to-m.from
+	if elapsed<m.from or elapsed>m.to or dur<=0 then return 0,m.accel,m.brake,m.distance end
+	local u=(elapsed-m.from)/dur
+	local v=m.distance/dur*shapes[m.shape](u)
+	return v,m.accel,m.brake,m.distance
+end
+
+-- Maximum yaw rate (rad/s) allowed during the route.
+function R.turnLimit(name,elapsed)
+	local r=R.Routes[name]
+	local o=r and r.rotate
+	if not o then return nil end
+	if elapsed<r.strikeAt then return o.assist end
+	if elapsed<r.followEnd then return o.strike end
+	return o.after
+end
+
+-- Hit window: returns true if the hitbox is live now. Also returns the window table.
+function R.hitActive(name,elapsed)
+	local r=R.Routes[name]
+	local h=r and r.hit
+	if not h then return false end
+	return elapsed>=h.start and elapsed<=h.finish,h
+end
+function R.parryActive(name,elapsed)
+	local r=R.Routes[name]
+	local p=r and r.parry
+	return p~=nil and elapsed>=p.from and elapsed<=p.to
+end
+function R.guarding(name,elapsed)
+	local r=R.Routes[name]
+	return r~=nil and r.guard==true and elapsed>=r.strikeAt*.5 and elapsed<r.total
+end
+
+-- VFX events: deterministic list, times in seconds from attack start.
+-- kinds: charge, trailOn, slash, impact, ground, trailOff, residue
+function R.events(name)
+	local r=R.Routes[name]
+	if not r or not r.slash then return {} end
+	local e={}
+	if r.charge then table.insert(e,{at=r.t[1]*.15,kind="charge",to=r.strikeAt}) end
+	table.insert(e,{at=r.strikeAt,kind="trailOn",profile=r.slash})
+	table.insert(e,{at=r.impactAt,kind="slash",profile=r.slash})
+	if r.ground then table.insert(e,{at=r.impactAt+.02,kind="ground",profile=r.slash,heavy=r.class=="heavy" or r.class=="finisher"}) end
+	table.insert(e,{at=r.followEnd,kind="trailOff"})
+	table.insert(e,{at=r.followEnd+.02,kind="residue",profile=r.slash})
+	return e
+end
+
+return R
 
 end,
 ["ReplicatedStorage/OneFrame/VFX/CombatFX"]=function(script,require)
@@ -7234,457 +5594,2242 @@ end
 return Wind
 
 end,
-["ReplicatedStorage/OneFrame/Route/Reactions"]=function(script,require)
--- ONE FRAME | Controlled hit-reaction library. Pure numbers, deterministic.
--- Every reaction is an authored displacement + rotation + lift profile. The
--- simulation samples it each tick; no physics forces are applied to victims.
-local Routes=require(script.Parent.Routes)
-local Rx={Defs={},Order={}}
-local pi=math.pi
-local GRAVITY=128 -- must equal Tuning.Gravity (asserted in tests)
-Rx.Gravity=GRAVITY
+["ReplicatedStorage/OneFrame/World/Atmosphere"]=function(script,require)
+-- ONE FRAME | Client atmosphere: post-processing, camera-following petals/motes, wind sway of tagged
+-- vegetation (nearest N only), floating anomaly shards. All per-frame work is bounded and quality scaled.
+local RS=game:GetService("RunService")
+local Lighting=game:GetService("Lighting")
+local Tags=game:GetService("CollectionService")
+local Pal=require(script.Parent.Parent.VFX.Palette)
+local A={}
+local V,CF=Vector3.new,CFrame.new
+local NS,NK=Pal.NS,Pal.NK
+local SWAY_RANGE,SWAY_MAX=150,110
 
-local function def(name,d)
-	d.name=name
-	d.moveDur=d.moveDur or .2
-	d.dist=d.dist or 0
-	d.yaw=d.yaw or 0
-	d.lift=d.lift or 0
-	d.shape=d.shape or "burst"
-	d.launchV=if d.lift>0 then math.sqrt(2*GRAVITY*d.lift) else 0
-	d.anim=d.anim or "Hit"
-	d.power=d.power or 1
-	d.invuln=d.invuln or 0
-	d.hitstop=d.hitstop or .03
-	d.lockAttack=d.lockAttack or d.stun
-	Rx.Defs[name]=d
-	table.insert(Rx.Order,name)
+local conn,folder
+local sway,float={},{}
+local function fx(class,name,props)
+	local o=Lighting:FindFirstChild(name) or Instance.new(class)
+	o.Name=name
+	for k,v in props do o[k]=v end
+	o.Parent=Lighting
+	return o
 end
---            stun = no input at all, lockAttack = no attacks (movement allowed afterwards), dur = total
-def("LightHit",  {stun=.24,dur=.32,dist=.55,moveDur=.12,anim="Hit",power=.85,hitstop=.03})
-def("HeavyHit",  {stun=.42,dur=.55,dist=1.5,moveDur=.20,anim="Hit",power=1.25,hitstop=.055})
-def("SideHit",   {stun=.28,dur=.38,dist=.75,moveDur=.14,yaw=.55,anim="Hit",power=1.0,hitstop=.035})
-def("RearHit",   {stun=.32,dur=.42,dist=1.0,moveDur=.16,yaw=0,anim="Hit",power=1.1,hitstop=.04,dirScale=1})
-def("Stagger",   {stun=.60,dur=.78,dist=1.1,moveDur=.24,anim="Break",power=1.0,hitstop=.05})
-def("Knockback", {stun=.62,dur=.80,dist=5.2,moveDur=.34,anim="Hit",power=1.45,hitstop=.06})
-def("Launch",    {stun=.95,dur=1.15,dist=1.9,moveDur=.40,lift=5.6,yaw=-pi*.5,anim="Break",power=1.3,hitstop=.05})
-def("Knockdown", {stun=1.30,dur=1.70,dist=4.4,moveDur=.32,anim="Break",power=1.6,hitstop=.075,invuln=.55,chain="Recovery"})
-def("GuardBreak",{stun=.85,dur=1.05,dist=1.3,moveDur=.22,anim="Break",power=1.4,hitstop=.07})
-def("GuardHit",  {stun=.10,dur=.18,dist=.45,moveDur=.10,anim="Hit",power=.5,hitstop=.04,lockAttack=.10})
-def("Parried",   {stun=.45,dur=.60,dist=.9,moveDur=.18,anim="Break",power=1.1,hitstop=.09})
--- Authored get-up chained after Knockdown (rework v2). Controlled rise, brief invulnerability.
-def("Recovery",  {stun=.30,dur=.55,dist=0,moveDur=.10,anim="Recover",power=.6,hitstop=0,invuln=.25,lockAttack=.30})
-
-Rx.Ids={}
-for i,n in Rx.Order do Rx.Ids[n]=i end
-
--- ctx: angle (0=attacker in front .. 180=behind, degrees), side (+1/-1), guarding,
---      airborne, poiseBroken, down (already knocked down)
-function Rx.select(hint,ctx)
-	if ctx.parrying then return "Parried" end
-	if ctx.guarding then
-		if hint=="Knockdown" or hint=="Heavy" or hint=="Knockback" or ctx.poiseBroken then return "GuardBreak" end
-		return "GuardHit"
-	end
-	if ctx.airborne or hint=="Launch" then return "Launch" end
-	if hint=="Knockdown" then return "Knockdown" end
-	if hint=="Knockback" then return "Knockback" end
-	if hint=="Stagger" or ctx.poiseBroken then return "Stagger" end
-	local a=ctx.angle or 0
-	if a>135 then return "RearHit" end
-	if a>60 then return "SideHit" end
-	if hint=="Heavy" then return "HeavyHit" end
-	return "LightHit"
+local function emitter(parent,name,props)
+	local e=Instance.new("ParticleEmitter") e.Name=name
+	for k,v in props do e[k]=v end
+	e.Parent=parent return e
 end
 
-local shapes=Routes.Shapes
--- Sample at time t (seconds since reaction start).
--- returns pushSpeed (studs/s along push direction), yawRate (rad/s), launchV (nonzero only
--- on the first tick), active(bool)
-function Rx.sample(name,t,h,power,side)
-	local d=Rx.Defs[name]
-	if not d then return 0,0,0,false end
-	if t<0 or t>=d.dur then return 0,0,0,false end
-	local speed,yaw,lv=0,0,0
-	if d.dist>0 and t<d.moveDur then
-		local u=t/d.moveDur
-		speed=d.dist*(power or 1)/d.moveDur*shapes[d.shape](u)
-		if d.yaw~=0 then yaw=d.yaw*(side or 1)/d.moveDur*shapes.bell(u) end
-	end
-	if d.launchV>0 and t<h then lv=d.launchV end
-	return speed,yaw,lv,true
-end
-function Rx.stunned(name,t)
-	local d=Rx.Defs[name]
-	return d~=nil and t<d.stun
-end
-function Rx.attackLocked(name,t)
-	local d=Rx.Defs[name]
-	return d~=nil and t<d.lockAttack
-end
-
--- Poise: damage accumulates, decays after 2s without hits. Returns new poise, broken.
-function Rx.poise(current,add,limit)
-	local p=current+add
-	if p>=limit then return 0,true end
-	return p,false
-end
-return Rx
-
-end,
-["ReplicatedStorage/OneFrame/Route/Routes"]=function(script,require)
--- ONE FRAME | Authored combat routes.
--- Pure data + pure functions (numbers only, no Roblox types) so the exact same
--- code runs in the server simulation, the client prediction and the headless tests.
---
--- A route = one authored action. Phases map 1:1 onto Motion.Moves[anim].t:
---   t[1] anticipation/load, t[2] strike (hitbox lives here), t[3] follow-through, t[4] recovery.
--- Times below are SECONDS FROM ATTACK START unless noted.
-local Motion=require(script.Parent.Parent.Motion)
-local R={Routes={},Intents={},IntentIds={}}
-
-local base=#Motion.AttackOrder
-R.IntentBase=base
-for i,name in {"Light","Strong"} do R.Intents[i]=name R.IntentIds[name]=base+i end
-R.IntentCount=#R.Intents
-
-R.BufferLead=.10        -- seconds before a window opens during which input is remembered (v2: real dead-zone)
-R.BufferHold=.40        -- hard cap a remembered input stays alive
-R.DashCancelFrom=.0     -- per-route override below
-R.MinRepeat=.10         -- global minimum spacing between two route starts
-R.DashWindow=.50        -- seconds after a dash start in which Light becomes a Dash Attack
-R.CounterWindow=.80     -- seconds a successful parry opens the counter route
-
--- helpers ------------------------------------------------------------------------
-local function def(name,spec)
-	local m=Motion.Moves[name]
-	assert(m,"route "..name.." has no Motion move")
-	spec.name=name
-	spec.anim=spec.anim or name
-	local t=m.t
-	local strikeAt=t[1]
-	local strikeEnd=t[1]+t[2]
-	spec.t=t
-	spec.total=m.total
-	spec.strikeAt=strikeAt
-	spec.strikeEnd=strikeEnd
-	spec.impactAt=t[1]+t[2]*(m.contactAt or .5)
-	spec.followEnd=t[1]+t[2]+t[3]
-	spec.class=spec.class or "light"
-	-- Hitbox: active slice of the strike phase, as fractions of t[2].
-	local h=spec.hit
-	if h then
-		h.from=h.from or .12 h.to=h.to or .95
-		h.start=t[1]+t[2]*h.from h.finish=t[1]+t[2]*h.to
-		h.radius=h.radius or .55
-		h.reach=h.reach or 1
-	end
-	-- Follow-up windows.  from/to are seconds from attack start.
-	for _,f in spec.follow or {} do
-		f.from=f.from or spec.impactAt
-		f.to=f.to or spec.total
-	end
-	spec.dashCancel=spec.dashCancel or spec.followEnd
-	spec.cost=spec.cost or 0
-	R.Routes[name]=spec
-	return spec
-end
-R.def=def
-
--- Movement profile shapes. Each integrates to 1 over u in [0,1].
-local shapes={
-	burst=function(u) return 3*(1-u)^2 end,                 -- explosive start, decays
-	bell=function(u) return (math.pi/2)*math.sin(math.pi*u) end, -- smooth push
-	ramp=function(u) return 2*u end,                        -- accelerates into strike
-	flat=function(u) return 1 end,
-}
-R.Shapes=shapes
-
--- ROUTES ---------------------------------------------------------------------------
--- Light chain: Cross -> Reverse -> Diagonal -> Turn (finisher)
-def("Cross",{class="light",damage=9,poise=9,
-	hit={from=.10,to=.92,radius=.6},
-	move={from=.06,to=.24,distance=1.7,shape="burst",accel=420,brake=110},
-	rotate={assist=7.5,strike=.7,after=3.5,until_="strike"},
-	reaction="Light",
-	slash="FastHorizontal",
-	follow={
-		{go="Reverse",input="Light"},
-		{go="Overhead",input="Strong",from=.20},
-		{go="Thrust",input="Light",dir="forward",from=.20},
-		{go="Rising",input="Light",dir="back",from=.20},
-	},
-	dashCancel=.30})
-def("Reverse",{class="light",damage=10,poise=10,
-	hit={from=.10,to=.92,radius=.6},
-	move={from=.05,to=.25,distance=1.5,shape="burst",accel=420,brake=110},
-	rotate={assist=6.5,strike=.6,after=3.5},
-	reaction="Light",
-	slash="ComboMulti",
-	follow={
-		{go="Diagonal",input="Light"},
-		{go="Heavy",input="Strong",from=.22},
-		{go="Rising",input="Light",dir="back",from=.20},
-	},
-	dashCancel=.30})
-def("Diagonal",{class="light",damage=12,poise=14,
-	hit={from=.08,to=.95,radius=.7},
-	move={from=.06,to=.28,distance=2.1,shape="bell",accel=380,brake=100},
-	rotate={assist=6,strike=.5,after=3},
-	reaction="Stagger",
-	slash="Diagonal",
-	follow={
-		{go="Turn",input="Light",from=.24},
-		{go="Swing",input="Strong",from=.24},
-	},
-	dashCancel=.34})
-def("Turn",{class="finisher",damage=20,poise=40,
-	hit={from=.05,to=.95,radius=.95},
-	move={from=.10,to=.42,distance=1.2,shape="bell",accel=300,brake=100},
-	rotate={assist=4,strike=0,after=2.5,spin=true},
-	reaction="Knockback",
-	slash="Finisher",ground=true,
-	follow={},
-	dashCancel=.50})
--- Heavy route
-def("Overhead",{class="heavy",damage=18,poise=30,stamina=14,
-	hit={from=.10,to=.90,radius=.7},
-	move={from=.10,to=.40,distance=2.0,shape="ramp",accel=300,brake=120},
-	rotate={assist=5,strike=.3,after=2.5},
-	reaction="Heavy",
-	slash="HeavyVertical",ground=true,charge=true,
-	follow={{go="Reverse",input="Light",from=.38}},
-	dashCancel=.55})
-def("Heavy",{class="heavy",damage=26,poise=45,stamina=22,
-	hit={from=.05,to=.95,radius=.85},
-	move={from=.34,to=.66,distance=2.4,shape="ramp",accel=300,brake=120},
-	rotate={assist=4.5,strike=.2,after=2},
-	reaction="Knockdown",
-	slash="Charged",ground=true,charge=true,
-	follow={{go="Swing",input="Strong",from=.55}},
-	dashCancel=.62})
-def("Swing",{class="finisher",damage=34,poise=70,stamina=26,
-	hit={from=.05,to=.95,radius=.95},
-	move={from=.28,to=.52,distance=2.6,shape="ramp",accel=300,brake=120},
-	rotate={assist=4,strike=.2,after=2},
-	reaction="Knockdown",
-	slash="Finisher",ground=true,charge=true,
-	follow={},
-	dashCancel=.70})
--- Directional / launcher / thrust
-def("Thrust",{class="light",damage=11,poise=12,
-	hit={from=.05,to=.95,radius=.45,reach=1.08},
-	move={from=.05,to=.20,distance=2.6,shape="burst",accel=520,brake=140},
-	rotate={assist=8,strike=.4,after=3},
-	reaction="Stagger",
-	slash="Thrust",
-	follow={{go="Reverse",input="Light",from=.22},{go="Lunge",input="Strong",from=.22}},
-	dashCancel=.26})
-def("Rising",{class="launcher",damage=13,poise=22,
-	hit={from=.08,to=.95,radius=.65},
-	move={from=.08,to=.30,distance=1.1,shape="burst",accel=380,brake=100},
-	rotate={assist=6,strike=.5,after=3},
-	reaction="Launch",
-	slash="Diagonal",
-	follow={{go="Aerial",input="Light",from=.28,air=true}},
-	dashCancel=.40})
-def("Aerial",{class="light",damage=12,poise=16,air=true,
-	hit={from=.08,to=.95,radius=.7},
-	move={from=.0,to=.2,distance=1.2,shape="bell",accel=300,brake=60},
-	rotate={assist=7,strike=.8,after=3},
-	reaction="Launch",
-	slash="Aerial",
-	follow={{go="Aerial",input="Light",from=.32,air=true},{go="Plunge",input="Strong",from=.30,air=true}},
-	dashCancel=.40})
--- Aerial finisher: air-to-ground slam (rework v2)
-def("Plunge",{class="finisher",damage=24,poise=55,stamina=18,air=true,
-	hit={from=.10,to=.90,radius=.8},
-	move={from=.05,to=.30,distance=1.6,shape="ramp",accel=300,brake=120},
-	rotate={assist=5,strike=.3,after=2.5},
-	reaction="Knockdown",
-	slash="Plunge",ground=true,
-	follow={},
-	dashCancel=.55})
--- Dash attack
-def("Lunge",{class="dash",damage=15,poise=20,stamina=10,
-	hit={from=.05,to=.95,radius=.55,reach=1.06},
-	move={from=.0,to=.30,distance=7.0,shape="ramp",accel=900,brake=160},
-	rotate={assist=1.5,strike=.3,after=2.5},
-	reaction="Knockback",
-	slash="Thrust",ground=false,
-	follow={{go="Reverse",input="Light",from=.30}},
-	dashCancel=.46})
--- Defensive
-def("Block",{class="guard",stamina=0,guard=true,
-	move={from=0,to=.1,distance=0,shape="flat",accel=60,brake=60},
-	rotate={assist=6,strike=6,after=6},
-	follow={{go="Parry",input="Parry",from=0,to=.2}},
-	dashCancel=.0})
-def("Parry",{class="parry",stamina=8,
-	parry={from=.052,to=.135},                   -- precise parry window (seconds from start)
-	move={from=0,to=.1,distance=0,shape="flat",accel=60,brake=60},
-	rotate={assist=6,strike=2,after=2},
-	follow={
-		{go="Riposte",input="Light",from=.135,needs="counter"},
-		{go="Riposte",input="Strong",from=.135,needs="counter"},
-	},
-	dashCancel=.135})
-def("Riposte",{class="counter",damage=22,poise=45,
-	hit={from=.05,to=.95,radius=.7,reach=1.05},
-	move={from=.06,to=.26,distance=2.6,shape="burst",accel=520,brake=130},
-	rotate={assist=9,strike=.6,after=3},
-	reaction="Knockback",
-	slash="Finisher",
-	follow={{go="Reverse",input="Light",from=.30},{go="Turn",input="Strong",from=.34}},
-	dashCancel=.35})
--- Studio-only legacy studies stay reachable from idle with direct keys; no hitbox.
-for _,n in {"Draw","Sheathe","Blocked","Miss","Hit","Break","Interrupt","Feint","Clash","DrawQuick","DrawCombat","DrawSlow","SheatheSlow","SheathePostCombat","Chiburi","Recover"} do
-	def(n,{class="util",follow={},dashCancel=Motion.Moves[n].total})
-end
-
--- QUERIES --------------------------------------------------------------------------
--- Map a request id to a route name. ctx is plain numbers/booleans:
---   current (route name or nil), grounded, sprint, dashAge (seconds since dash start or nil),
---   fwd/side (move input relative to facing, -1..1), counter (bool)
--- Returns routeName, input ("Light"/"Strong"/nil)
-local function relative(mx,mz,yaw)
-	-- Facing in this project: LookVector=(-sin yaw,0,-cos yaw), RightVector=(cos yaw,0,-sin yaw)
-	local s,c=math.sin(yaw),math.cos(yaw)
-	return mx*(-s)+mz*(-c), mx*c+mz*(-s)
-end
-R.relative=relative
-
-function R.resolve(id,ctx)
-	if id>base then
-		local input=R.Intents[id-base]
-		if not input then return nil end
-		local cur=ctx.current and R.Routes[ctx.current]
-		-- 1) explicit follow edges from the current route that match the held direction
-		if cur then
-			local fwd=ctx.fwd or 0
-			local best
-			for _,f in cur.follow do
-				if f.input==input then
-					local ok=true
-					if f.dir=="forward" then ok=fwd>.55 elseif f.dir=="back" then ok=fwd<-.55 end
-					if f.air and ctx.grounded then ok=false end
-					if f.needs=="counter" and not ctx.counter then ok=false end
-					if ok and (not best or f.dir) then best=f end
+function A.start(level) -- level: 0 low, 1 medium, 2 high
+	level=level or 2
+	if conn then return end
+	fx("ColorCorrectionEffect","OF_Grade",{Saturation=-.14,Contrast=.14,Brightness=-.02,TintColor=Color3.fromRGB(232,218,255)})
+	fx("BloomEffect","OF_Bloom",{Intensity=.32,Size=18,Threshold=1.7,Enabled=level>=1})
+	fx("DepthOfFieldEffect","OF_DoF",{FarIntensity=.16,NearIntensity=0,FocusDistance=60,InFocusRadius=90,Enabled=level>=2})
+	fx("SunRaysEffect","OF_Rays",{Intensity=.04,Spread=.6,Enabled=level>=1})
+	folder=Instance.new("Folder") folder.Name="OF_Atmosphere" folder.Parent=workspace
+	local anchor=Instance.new("Part") anchor.Name="Drift" anchor.Anchored=true anchor.CanCollide=false anchor.CanQuery=false anchor.CanTouch=false
+	anchor.Transparency=1 anchor.Size=V(90,1,90) anchor.Parent=folder
+	local rate=({6,14,22})[level+1]
+	emitter(anchor,"Petals",{Texture=Pal.Texture.Sparkle,Rate=rate,Lifetime=NumberRange.new(6,10),Speed=NumberRange.new(.5,2),
+		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(30,30),Acceleration=V(2.2,-1.2,.6),Drag=.6,
+		Color=Pal.ramp(Pal.Leaf,Pal.LeafDark),LightEmission=.05,LightInfluence=.9,Size=NS({NK(0,.22),NK(1,.2)}),
+		Transparency=NS({NK(0,1),NK(.1,.1),NK(.9,.2),NK(1,1)}),RotSpeed=NumberRange.new(-80,80),Rotation=NumberRange.new(0,360),LockedToPart=false})
+	emitter(anchor,"Wisps",{Texture=Pal.Texture.Sparkle,Rate=rate*.5,Lifetime=NumberRange.new(5,9),Speed=NumberRange.new(.2,1),
+		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(60,60),Acceleration=V(0,.35,0),Drag=.8,
+		Color=Pal.ramp(Pal.VioletBright,Pal.Violet),LightEmission=.8,LightInfluence=0,Size=NS({NK(0,.0),NK(.5,.35),NK(1,0)}),
+		Transparency=NS({NK(0,1),NK(.3,.35),NK(1,1)}),LockedToPart=false})
+	local function reg(p) if p:IsA("BasePart") then
+		-- pivot at the visual base: vertical extent differs for rotated cylinders (long axis X) vs balls
+		local vertical=if p.Shape==Enum.PartType.Cylinder then p.Size.X else p.Size.Y
+		sway[p]={origin=p.CFrame,base=p.Position-Vector3.yAxis*(vertical*.5),phase=(p.Position.X*.13+p.Position.Z*.07)%6.28,amp=if p.Shape==Enum.PartType.Ball then .02 else .035}
+	end end
+	for _,p in Tags:GetTagged("OF_Sway") do reg(p) end
+	local c1=Tags:GetInstanceAddedSignal("OF_Sway"):Connect(reg)
+	local c2=Tags:GetInstanceRemovedSignal("OF_Sway"):Connect(function(p) sway[p]=nil end)
+	local function regF(p) float[p]=p:GetAttribute("a") and {cx=p:GetAttribute("cx"),cy=p:GetAttribute("cy"),cz=p:GetAttribute("cz"),r=p:GetAttribute("r"),a=p:GetAttribute("a"),k=p:GetAttribute("k"),spin=p.CFrame.Rotation} end
+	for _,p in Tags:GetTagged("OF_Float") do regF(p) end
+	local c3=Tags:GetInstanceAddedSignal("OF_Float"):Connect(regF)
+	local c4=Tags:GetInstanceRemovedSignal("OF_Float"):Connect(function(p) float[p]=nil end)
+	local frame,list=0,{}
+	local c5=RS.RenderStepped:Connect(function(dt)
+		local cam=workspace.CurrentCamera
+		if not cam then return end
+		local cp=cam.CFrame.Position
+		anchor.CFrame=CF(cp+V(0,28,0)+cam.CFrame.LookVector*V(30,0,30))
+		frame+=1
+		local t=os.clock()
+		for p,f in float do
+			if p.Parent then
+				local a=f.a+t*.18*f.k
+				p.CFrame=CF(f.cx+math.cos(a)*f.r,f.cy+math.sin(t*.7+f.a*3)*1.1,f.cz+math.sin(a)*f.r)*f.spin*CFrame.Angles(0,t*.4*f.k,0)
+			end
+		end
+		if frame%2==0 then
+			table.clear(list)
+			for p,s in sway do
+				if p.Parent and (s.origin.Position-cp).Magnitude<SWAY_RANGE then
+					list[#list+1]=p
+					if #list>=SWAY_MAX then break end
 				end
 			end
-			if best then return best.go,input,best end
-			return nil,input
+			local gust=.6+.4*math.sin(t*.37)
+			for _,p in list do
+				local s=sway[p]
+				local ang=math.sin(t*1.1+s.phase)*s.amp*gust
+				local rot=CFrame.Angles(ang,0,ang*.6)
+				p.CFrame=CF(s.base)*rot*CF(-s.base)*s.origin
+			end
 		end
-		-- 2) openers
-		if input=="Light" then
-			if not ctx.grounded then return "Aerial",input end
-			if ctx.counter and ctx.recentParry then return "Riposte",input end
-			if ctx.dashAge and ctx.dashAge<=R.DashWindow then return "Lunge",input end
-			if ctx.sprint then return "Lunge",input end
-			local fwd=ctx.fwd or 0
-			if fwd<-.55 then return "Rising",input end
-			return "Cross",input
+	end)
+	conn={c1,c2,c3,c4,c5}
+end
+function A.stop()
+	if not conn then return end
+	for _,c in conn do c:Disconnect() end
+	conn=nil
+	for p,s in sway do if p.Parent then p.CFrame=s.origin end end
+	table.clear(sway) table.clear(float)
+	if folder then folder:Destroy() folder=nil end
+	for _,n in {"OF_Grade","OF_Bloom","OF_DoF","OF_Rays"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+end
+return A
+
+end,
+["ReplicatedStorage/OneFrame/World/Layout"]=function(script,require)
+-- ONE FRAME | World layout. PURE DATA + MATH (no Instances) so it can be validated headlessly.
+-- +Z is "north". The existing training lab occupies x[-50,50] z[-140,22] and is preserved untouched;
+-- the world grows around it. Composition: spawn in the shrine sanctuary, a stone road leading
+-- south to the training yard, a river + bridge to the temple on the far hill, village east,
+-- ruined arena west, bamboo + sakura groves, a mountain ring that frames everything.
+local L={}
+L.Seed=20260101
+L.Half=256            -- terrain covers [-Half,Half]^2
+L.Step=4              -- terrain column width (voxel size)
+L.BaseY=1             -- matches the lab floor top
+L.Lab={x0=-50,x1=50,z0=-140,z1=22}
+
+local function smooth(a,b,x) local t=math.clamp((x-a)/(b-a),0,1) return t*t*(3-2*t) end
+L.smooth=smooth
+
+-- deterministic PRNG (no dependence on Roblox Random so headless == in-game)
+function L.rng(seed)
+	local s=seed%2147483647
+	if s<=0 then s+=2147483646 end
+	local r={}
+	function r.next() s=(s*48271)%2147483647 return s/2147483647 end
+	function r.range(a,b) return a+(b-a)*r.next() end
+	function r.int(a,b) return math.floor(r.range(a,b+1)) end
+	return r
+end
+
+-- Flat building zones: terrain is pulled to y inside (rx,rz) and blends over `blend` studs.
+L.Zones={
+	{name="Sanctuary",x=0,z=76,rx=46,rz=44,y=1,blend=26},
+	{name="Lab",x=0,z=-59,rx=62,rz=96,y=1,blend=30},
+	{name="Village",x=150,z=56,rx=44,rz=40,y=2,blend=24},
+	{name="Arena",x=-140,z=40,rx=40,rz=40,y=1,blend=24},
+	{name="Temple",x=0,z=226,rx=34,rz=26,y=12,blend=22},
+	{name="Ruins",x=120,z=-150,rx=26,rz=26,y=1,blend=18},
+	{name="Paddies",x=150,z=132,rx=48,rz=30,y=1.5,blend=18},
+}
+L.Roads={ -- polylines of the stone road (width in studs)
+	{width=7,pts={{0,48},{0,30},{0,22}}},                                       -- sanctuary -> lab
+	{width=6,pts={{46,76},{90,70},{120,62},{150,56}}},                          -- sanctuary -> village
+	{width=6,pts={{-46,76},{-90,60},{-120,48},{-140,40}}},                      -- sanctuary -> arena
+	{width=6,pts={{22,112},{22,140},{22,170},{10,196},{0,210},{0,226}}},        -- sanctuary -> bridge -> temple
+}
+L.River={width=15,depth=4,pts={{-256,178},{-170,163},{-90,156},{-20,152},{50,152},{140,168},{256,160}}}
+L.Bridge={x=22,z=152,length=32,width=8} -- crosses river along z
+L.Params={Forest=150,GroundCover=180,Logs=14}
+
+local function distSeg(px,pz,ax,az,bx,bz)
+	local dx,dz=bx-ax,bz-az
+	local t=math.clamp(((px-ax)*dx+(pz-az)*dz)/math.max(1e-6,dx*dx+dz*dz),0,1)
+	local qx,qz=ax+dx*t,az+dz*t
+	return math.sqrt((px-qx)^2+(pz-qz)^2),t
+end
+function L.distPoly(px,pz,pts)
+	local best=1e9
+	for i=1,#pts-1 do
+		local d=distSeg(px,pz,pts[i][1],pts[i][2],pts[i+1][1],pts[i+1][2])
+		if d<best then best=d end
+	end
+	return best
+end
+function L.riverDist(x,z) return L.distPoly(x,z,L.River.pts)-L.River.width*.5 end -- <0 inside water
+function L.roadDist(x,z)
+	local best=1e9
+	for _,r in L.Roads do best=math.min(best,L.distPoly(x,z,r.pts)-r.width*.5) end
+	return best
+end
+
+local function natural(x,z)
+	local r=math.sqrt(x*x+z*z)
+	-- domain warp bends ridgelines so hills never read as a uniform ring
+	local wx=math.noise(x/92+11.3,z/92,L.Seed*.001)*20
+	local wz=math.noise(x/92,z/92+5.7,L.Seed*.001)*20
+	local X,Z=x+wx,z+wz
+	-- multi-octave rolling countryside
+	local rolling=math.noise(X/64,Z/64,L.Seed*.001)*4.6
+		+math.noise(X/27,Z/27,7.3)*1.7
+		+math.noise(X/13,Z/13,3.1)*.55
+	-- mountain ring framing the play space, varied by a ridged mask
+	local ring=smooth(170,300,r)
+	local ridge=math.noise(X/78,Z/78,3.1)+.55
+	local mountain=ring*(62+95*math.clamp(ridge,0,1.7))
+	-- a dominant north-east range behind the temple for a strong silhouette
+	local ne=smooth(0,1,(x+z)/360)*smooth(120,260,r)
+	local rangeNE=ne*42*(0.6+0.4*math.noise(X/50,Z/50,9.2))
+	-- a soft dry valley to the south-west breaks the bowl symmetry
+	local valley=math.exp(-((x+150)^2+(z+40)^2)/9000)*-6
+	local h=L.BaseY+rolling+mountain+rangeNE+valley
+	-- rocky plateaus in the north-east pass: discrete flat tops with irregular edges
+	local passMask=smooth(0,1,(x+z)/300)*smooth(150,240,r)
+	if passMask>0 then
+		local mesa=math.clamp(math.noise(X/46,Z/46,17.7)+.5,0,1)
+		h+=passMask*(math.floor(mesa*3)/3)*18
+	end
+	-- irregular cliff bands: partially quantize tall mountain slopes into stepped ledges
+	local steep=math.clamp((mountain-30)/60,0,1)
+	if steep>0 then
+		h+=(math.floor(h/7)*7-h)*steep*.3
+	end
+	return h
+end
+function L.height(x,z)
+	local h=natural(x,z)
+	for _,zn in L.Zones do
+		local dx=math.max(0,math.abs(x-zn.x)-zn.rx)
+		local dz=math.max(0,math.abs(z-zn.z)-zn.rz)
+		local d=math.sqrt(dx*dx+dz*dz)
+		local w=1-smooth(0,zn.blend,d)
+		if w>0 then h=h+(zn.y-h)*w end
+	end
+	-- still-pond pad: flatten a small disc so the water surface sits level
+	local pd=math.sqrt((x+64)^2+(z-112)^2)
+	if pd<20 then h=h+(1-h)*(1-smooth(12,20,pd)) end
+	local rd=L.riverDist(x,z)
+	if rd<14 then
+		-- carve a bank down to river bed, steeper near the water
+		local bank=1-smooth(0,14,rd)
+		local bed=L.BaseY-L.River.depth
+		h=h+(math.min(h,bed+ (math.max(rd,0)*.28)) -h)*bank
+	end
+	return h
+end
+function L.slope(x,z)
+	local s=2
+	local hx=(L.height(x+s,z)-L.height(x-s,z))/(2*s)
+	local hz=(L.height(x,z+s)-L.height(x,z-s))/(2*s)
+	return math.sqrt(hx*hx+hz*hz)
+end
+function L.inLab(x,z,pad) pad=pad or 0 local b=L.Lab return x>=b.x0-pad and x<=b.x1+pad and z>=b.z0-pad and z<=b.z1+pad end
+function L.inZone(name,x,z)
+	for _,zn in L.Zones do if zn.name==name then return math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz end end
+	return false
+end
+-- distinct environmental regions drive vegetation kind/density + ground cover
+function L.region(x,z)
+	local r=math.sqrt(x*x+z*z)
+	if L.inLab(x,z,0) then return "Lab" end
+	if L.inZone("Village",x,z) or L.inZone("Paddies",x,z) then return "Village" end
+	if L.inZone("Temple",x,z) or L.inZone("Sanctuary",x,z) then return "ShrineMountain" end
+	if L.riverDist(x,z)<10 then return "RiverFalls" end
+	if L.height(x,z)>40 then return "RockyPass" end
+	if math.sqrt((x+64)^2+(z-112)^2)<46 then return "SakuraValley" end
+	for _,g in {{-120,-110,50},{-190,110,40},{170,-70,36}} do
+		if math.sqrt((x-g[1])^2+(z-g[2])^2)<g[3] then return "Bamboo" end
+	end
+	if z<-60 then return "Grassland" end
+	return "Forest"
+end
+
+-- ===== authored placement lists =====
+function L.generate()
+	local rng=L.rng(L.Seed)
+	local W={torii={},lanterns={},houses={},bamboo={},sakura={},pillars={},dummies={},anomalies={},rocks={},props={},
+		shrine={x=0,z=100,w=22,d=14,facing=0},spawn={x=0,z=62},
+		sanctuary={x=0,z=78,w=84,d=76},pagoda={x=0,z=228}}
+	-- torii: entrance gate to the sanctuary, a second processional gate, one at the temple stairs
+	W.torii[#W.torii+1]={x=0,z=44,scale=1.15}
+	W.torii[#W.torii+1]={x=0,z=64,scale=1}
+	W.torii[#W.torii+1]={x=0,z=206,scale=1.2}
+	W.torii[#W.torii+1]={x=102,z=66,scale=.9}
+	-- lantern lines along the roads (every ~14 studs, alternating sides). Only a subset get lights.
+	for ri,rd in L.Roads do
+		local pts=rd.pts
+		local acc=0
+		for i=1,#pts-1 do
+			local ax,az,bx,bz=pts[i][1],pts[i][2],pts[i+1][1],pts[i+1][2]
+			local len=math.sqrt((bx-ax)^2+(bz-az)^2)
+			local dx,dz=(bx-ax)/len,(bz-az)/len
+			local t=0
+			while t<len do
+				if acc>=14 then
+					acc=0
+					local side=(#W.lanterns%2==0) and 1 or -1
+					local px=ax+dx*t+(-dz)*side*(rd.width*.5+1.6)
+					local pz=az+dz*t+(dx)*side*(rd.width*.5+1.6)
+					if not L.inLab(px,pz,2) and L.riverDist(px,pz)>3 then
+						W.lanterns[#W.lanterns+1]={x=px,z=pz,lit=(#W.lanterns%3==0)}
+					end
+				end
+				t+=2 acc+=2
+			end
+		end
+	end
+	-- sanctuary courtyard lanterns (ring), lit
+	for i=1,8 do
+		local a=i/8*math.pi*2
+		W.lanterns[#W.lanterns+1]={x=math.cos(a)*30,z=78+math.sin(a)*28,lit=true,courtyard=true}
+	end
+	-- village: houses on a loose ring around a well, facing centre
+	local vc=L.Zones[3]
+	for i=1,7 do
+		local a=i/7*math.pi*2+rng.range(-.15,.15)
+		local rr=rng.range(18,28)
+		W.houses[#W.houses+1]={x=vc.x+math.cos(a)*rr,z=vc.z+math.sin(a)*rr*.85,yaw=a+math.pi,w=rng.range(9,13),d=rng.range(8,11)}
+	end
+	-- arena: ring of broken pillars + dummies
+	local ac=L.Zones[4]
+	for i=1,12 do
+		local a=i/12*math.pi*2
+		W.pillars[#W.pillars+1]={x=ac.x+math.cos(a)*27,z=ac.z+math.sin(a)*27,h=rng.range(5,17),broken=rng.next()<.55,lean=rng.range(-.12,.12)}
+	end
+	for i=1,3 do
+		local a=i/3*math.pi*2+.5
+		W.dummies[#W.dummies+1]={name="Arena"..i,x=ac.x+math.cos(a)*11,z=ac.z+math.sin(a)*11,faceX=ac.x,faceZ=ac.z}
+	end
+	-- ruins field (southeast): scattered but clustered fallen pillars
+	local rc=L.Zones[6]
+	for i=1,9 do
+		W.pillars[#W.pillars+1]={x=rc.x+rng.range(-20,20),z=rc.z+rng.range(-20,20),h=rng.range(3,10),broken=true,lean=rng.range(-.3,.3)}
+	end
+	-- bamboo groves: dense stalks, rejection sampled inside discs, clear of roads/river/lab/zones
+	local function clear(x,z,pad)
+		if math.abs(x)>L.Half-8 or math.abs(z)>L.Half-8 then return false end
+		if L.inLab(x,z,6) then return false end
+		if L.riverDist(x,z)<(pad or 6) then return false end
+		if L.roadDist(x,z)<4 then return false end
+		for _,zn in L.Zones do
+			if math.abs(x-zn.x)<zn.rx+4 and math.abs(z-zn.z)<zn.rz+4 then return false end
+		end
+		return L.slope(x,z)<.7
+	end
+	L.clear=clear
+	local groves={{-120,-110,50,110},{-190,110,40,60},{170,-70,36,70}}
+	for _,g in groves do
+		local placed,tries=0,0
+		while placed<g[4] and tries<g[4]*12 do
+			tries+=1
+			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*g[3]
+			local x,z=g[1]+math.cos(a)*rr,g[2]+math.sin(a)*rr
+			if clear(x,z) then W.bamboo[#W.bamboo+1]={x=x,z=z,h=rng.range(22,34),lean=rng.range(-.07,.07)} placed+=1 end
+		end
+	end
+	-- sakura: avenue lining the sanctuary->lab road plus groves by the river
+	for i=0,5 do
+		for _,side in {-1,1} do
+			local x,z=side*13,24+i*5
+			if i>=0 and not L.inLab(x,z,0) then W.sakura[#W.sakura+1]={x=x,z=z+10,s=rng.range(.9,1.2)} end
+		end
+	end
+	for _,c in {{-70,128,30},{105,138,28},{-30,190,22}} do
+		local placed,tries=0,0
+		while placed<9 and tries<200 do
+			tries+=1
+			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*c[3]
+			local x,z=c[1]+math.cos(a)*rr,c[2]+math.sin(a)*rr
+			if clear(x,z,10) then W.sakura[#W.sakura+1]={x=x,z=z,s=rng.range(.8,1.5)} placed+=1 end
+		end
+	end
+	-- rocks near river & arena for visual breakup
+	for i=1,28 do
+		local x,z=rng.range(-230,230),rng.range(-230,230)
+		if clear(x,z,3) then W.rocks[#W.rocks+1]={x=x,z=z,s=rng.range(2,7),yaw=rng.range(0,6.28)} end
+	end
+	-- destructible props (urns/crates) near the village, ruins and arena. Breakable by routes.
+	local function propsAround(zn,count,rmin,rmax,kind)
+		local placed,tries=0,0
+		while placed<count and tries<count*30 do
+			tries+=1
+			local a,rr=rng.range(0,6.283),rng.range(rmin,rmax)
+			local x,z=zn.x+math.cos(a)*rr,zn.z+math.sin(a)*rr
+			local ok=clear(x,z,4) or (math.abs(x-zn.x)<zn.rx and math.abs(z-zn.z)<zn.rz and L.riverDist(x,z)>4 and L.roadDist(x,z)>2.5)
+			if ok then
+				for _,h in W.houses do if (h.x-x)^2+(h.z-z)^2<(math.max(h.w,h.d)*.5+3)^2 then ok=false end end
+				for _,pl in W.pillars do if (pl.x-x)^2+(pl.z-z)^2<16 then ok=false end end
+			end
+			if ok then W.props[#W.props+1]={x=x,z=z,kind=(placed%2==0) and "Urn" or "Crate",yaw=rng.range(0,6.28)} placed+=1 end
+		end
+	end
+	propsAround(L.Zones[3],9,10,34)
+	propsAround(L.Zones[6],6,8,24)
+	propsAround(L.Zones[4],5,32,38)
+	-- magical anomalies: floating shard rings (client animates)
+	W.anomalies[#W.anomalies+1]={x=ac.x,z=ac.z,y=34,r=14,n=9,kind="Arena"}
+	W.anomalies[#W.anomalies+1]={x=0,z=226,y=50,r=18,n=11,kind="Temple"}
+	W.anomalies[#W.anomalies+1]={x=120,z=-150,y=22,r=10,n=7,kind="Ruins"}
+	-- ===== v3: richer authored environment (paddies, pond, stairs, maples, mixed forest, well) =====
+	W.paddies={}
+	for _,pc in {{118,118},{152,130},{184,116},{138,152}} do
+		if L.riverDist(pc[1],pc[2])>3 and not L.inLab(pc[1],pc[2],4) then
+			W.paddies[#W.paddies+1]={x=pc[1],z=pc[2],w=rng.range(16,22),d=rng.range(12,16),yaw=rng.range(-.2,.2)}
+		end
+	end
+	W.pond={x=-64,z=112,r=15}
+	W.stairs={{x=0,z=200,steps=8,dir=1,y0=L.height(0,200),y1=L.height(0,224)}}
+	local vc2=L.Zones[3]
+	W.well={x=vc2.x,z=vc2.z}
+	for i=1,3 do W.torii[#W.torii+1]={x=6,z=150+i*16,scale=.85} end
+	W.maples={}
+	for _,c in {{-180,90,26},{-110,70,20},{170,-110,22}} do
+		local placed,tries=0,0
+		while placed<8 and tries<220 do
+			tries+=1
+			local a,rr=rng.range(0,6.283),math.sqrt(rng.next())*c[3]
+			local x,z=c[1]+math.cos(a)*rr,c[2]+math.sin(a)*rr
+			if clear(x,z,9) then W.maples[#W.maples+1]={x=x,z=z,s=rng.range(.9,1.5)} placed+=1 end
+		end
+	end
+	-- mixed forest: Poisson-disc spacing, density rises with elevation (no uniform scatter)
+	W.forest={}
+	local cell=18
+	local grid={}
+	local function farEnough(x,z,minD)
+		local gx,gz=math.floor(x/cell),math.floor(z/cell)
+		for ix=gx-1,gx+1 do for iz=gz-1,gz+1 do
+			local b=grid[ix..","..iz]
+			if b then for _,q in b do if (q[1]-x)^2+(q[2]-z)^2<minD*minD then return false end end end
+		end end
+		return true
+	end
+	local function occupy(x,z)
+		local k=math.floor(x/cell)..","..math.floor(z/cell)
+		grid[k]=grid[k] or {}
+		table.insert(grid[k],{x,z})
+	end
+	local kinds={"pine","pine","maple","oak"}
+	local placed,tries=0,0
+	while placed<L.Params.Forest and tries<4200 do
+		tries+=1
+		local x,z=rng.range(-238,238),rng.range(-238,238)
+		if clear(x,z,7) and farEnough(x,z,11) then
+			local reg=L.region(x,z)
+			local density=math.clamp((L.height(x,z)-2)/30,0.25,1)
+			if reg=="Grassland" then density*=.3 elseif reg=="Forest" then density=math.min(1,density*1.3) end
+			if rng.next()<density then
+				local kind=if reg=="RockyPass" then "pine" elseif reg=="SakuraValley" then "maple" elseif reg=="Grassland" then "oak" else kinds[rng.int(1,4)]
+				W.forest[#W.forest+1]={x=x,z=z,kind=kind,s=rng.range(.8,1.6)}
+				occupy(x,z) placed+=1
+			end
+		end
+	end
+	-- ground cover (ferns/tufts/bushes/scree), Poisson-spaced, biome-typed
+	W.groundcover={}
+	local gc,gtries=0,0
+	while gc<L.Params.GroundCover and gtries<5200 do
+		gtries+=1
+		local x,z=rng.range(-236,236),rng.range(-236,236)
+		if clear(x,z,5) and farEnough(x,z,7) then
+			local reg=L.region(x,z)
+			local kind=if reg=="Bamboo" then "fern" elseif reg=="Grassland" then "tuft" elseif reg=="RockyPass" then "scree" else "bush"
+			W.groundcover[#W.groundcover+1]={x=x,z=z,kind=kind,s=rng.range(.6,1.3)}
+			occupy(x,z) gc+=1
+		end
+	end
+	-- fallen logs in the forest
+	W.logs={}
+	local lg=0
+	while lg<L.Params.Logs and gtries<9500 do
+		gtries+=1
+		local x,z=rng.range(-220,220),rng.range(-220,220)
+		if clear(x,z,6) and farEnough(x,z,12) and L.region(x,z)=="Forest" then
+			W.logs[#W.logs+1]={x=x,z=z,yaw=rng.range(0,6.28),len=rng.range(6,11)}
+			occupy(x,z) lg+=1
+		end
+	end
+	-- zen stone arrangements in the shrine courtyard
+	W.stoneClusters={}
+	for i=1,3 do
+		local a=i/3*6.283
+		W.stoneClusters[#W.stoneClusters+1]={x=math.cos(a)*20,z=78+math.sin(a)*16,n=rng.int(3,5)}
+	end
+	return W
+end
+
+-- ===== validation (headless) =====
+function L.validate(W)
+	local errs={}
+	local function err(s) errs[#errs+1]=s end
+	local function inBounds(x,z) return math.abs(x)<=L.Half-2 and math.abs(z)<=L.Half-2 end
+	local function chk(kind,list,riverPad)
+		for i,o in list do
+			if not inBounds(o.x,o.z) then err(kind..i.." out of bounds") end
+			if L.inLab(o.x,o.z,0) then err(kind..i.." inside lab") end
+			if L.riverDist(o.x,o.z)<(riverPad or 2) and kind~="bridge" then err(kind..i.." in river") end
+		end
+	end
+	chk("torii",W.torii) chk("house",W.houses,4) chk("pillar",W.pillars) chk("bamboo",W.bamboo,4)
+	chk("sakura",W.sakura,4) chk("dummy",W.dummies) chk("prop",W.props,3)
+	if #W.props<12 then err("too few destructible props: "..#W.props) end
+	for i,o in W.lanterns do if not inBounds(o.x,o.z) then err("lantern"..i.." oob") end end
+	-- houses: slope and spacing
+	for i,h in W.houses do
+		if L.slope(h.x,h.z)>.35 then err("house"..i.." on steep ground "..L.slope(h.x,h.z)) end
+		for j=i+1,#W.houses do
+			local o=W.houses[j]
+			if math.sqrt((h.x-o.x)^2+(h.z-o.z)^2)<(h.w+o.w)*.5+2 then err("house overlap "..i.."/"..j) end
+		end
+	end
+	-- sanctuary must contain spawn and shrine; must not intersect lab
+	local s=W.sanctuary
+	if math.abs(W.spawn.x-s.x)>s.w*.5 or math.abs(W.spawn.z-s.z)>s.d*.5 then err("spawn outside sanctuary") end
+	if L.inLab(s.x,s.z-s.d*.5,0) then err("sanctuary overlaps lab") end
+	-- bridge crosses the river and its ends are on land
+	local b=L.Bridge
+	if L.riverDist(b.x,b.z)>-1 then err("bridge centre not over water") end
+	if L.riverDist(b.x,b.z-b.length*.5-2)<1 or L.riverDist(b.x,b.z+b.length*.5+2)<1 then err("bridge ends in water") end
+	-- every road ends connect to something (distance to a zone)
+	for i,rd in L.Roads do
+		local e=rd.pts[#rd.pts]
+		local ok=false
+		for _,zn in L.Zones do if math.abs(e[1]-zn.x)<=zn.rx+2 and math.abs(e[2]-zn.z)<=zn.rz+2 then ok=true end end
+		if not ok then err("road"..i.." dead-ends") end
+	end
+	-- flat zones really are flat at centre; mountains rise at the rim
+	for _,zn in L.Zones do
+		if math.abs(L.height(zn.x,zn.z)-zn.y)>.01 then err(zn.name.." not flat") end
+	end
+	if L.height(L.Half,L.Half)<40 then err("no mountain wall at rim") end
+	-- v3 content checks (additive; existing invariants above are unchanged)
+	for i,o in W.paddies or {} do
+		if not inBounds(o.x,o.z) then err("paddy"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("paddy"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<2 then err("paddy"..i.." in river") end
+	end
+	for i,o in W.maples or {} do
+		if not inBounds(o.x,o.z) then err("maple"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("maple"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<4 then err("maple"..i.." in river") end
+	end
+	for i,o in W.forest or {} do
+		if not inBounds(o.x,o.z) then err("forest"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("forest"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<4 then err("forest"..i.." in river") end
+	end
+	if W.pond and (math.abs(W.pond.x)>L.Half-2 or math.abs(W.pond.z)>L.Half-2) then err("pond oob") end
+	for i,o in W.groundcover or {} do
+		if not inBounds(o.x,o.z) then err("groundcover"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("groundcover"..i.." in lab") end
+	end
+	for i,o in W.logs or {} do
+		if not inBounds(o.x,o.z) then err("log"..i.." oob") end
+		if L.inLab(o.x,o.z,0) then err("log"..i.." in lab") end
+		if L.riverDist(o.x,o.z)<3 then err("log"..i.." in river") end
+	end
+	for i,o in W.stoneClusters or {} do
+		if not inBounds(o.x,o.z) then err("stoneCluster"..i.." oob") end
+	end
+	return errs
+end
+return L
+
+end,
+["ServerStorage/CombatServer"]=function(script,require)
+-- ONE FRAME | Server-authoritative combat resolution for authored routes.
+-- Called once per fixed tick from Match.server.luau after every Simulation.step.
+-- Clients never report hits: they only send sanitized Intent packets (Protocol.sanitize).
+-- This module:
+--   * validates route + hit window timing from the SERVER's own simulation state
+--   * sweeps the blade segment (3 sub-samples per tick) against victim capsules
+--   * resolves parry / guard / hit, applies damage and authored reactions
+--   * broadcasts one compact Strike event to nearby clients for VFX / camera
+local storage=game:GetService("ReplicatedStorage").OneFrame
+local Tags=game:GetService("CollectionService")
+local Players=game:GetService("Players")
+local S=require(storage.Simulation)
+local T=require(storage.Tuning)
+local D=require(storage.Dynamics)
+local Routes=require(storage.Route.Routes)
+local Rx=require(storage.Route.Reactions)
+local Motion=require(storage.Motion)
+
+local C={}
+C.Kind={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
+local V=Vector3.new
+local VIEW=185
+local BROAD=10
+local capsuleTop,capsuleBottom,capsuleRadius=1.1,-2.1,.95
+
+local strike -- RemoteEvent
+local targets={}   -- non-player hittable models: model -> {h=Humanoid,root=Part,react=nil,...}
+local sanctuaries={}
+local props={}     -- destructible BaseParts tagged OF_Destructible: part -> {hp,max,solid,transparency,restore}
+local PROP_RESPAWN=28
+
+function C.init(remote)
+	strike=remote
+	local function addTarget(m)
+		local h=m:FindFirstChildOfClass("Humanoid")
+		local r=m:FindFirstChild("HumanoidRootPart")
+		if h and r then targets[m]={model=m,h=h,root=r,home=r.CFrame,max=h.MaxHealth,s=S.new(r.Position,select(2,r.CFrame:ToOrientation())),regen=0} end
+	end
+	for _,m in Tags:GetTagged("OF_Target") do addTarget(m) end
+	Tags:GetInstanceAddedSignal("OF_Target"):Connect(addTarget)
+	Tags:GetInstanceRemovedSignal("OF_Target"):Connect(function(m) targets[m]=nil end)
+	local function addProp(p)
+		if p:IsA("BasePart") then
+			local hp=p:GetAttribute("Hp") or 2
+			props[p]={hp=hp,max=hp,solid=p.CanCollide,trans=p.Transparency,restore=0}
+		end
+	end
+	for _,p in Tags:GetTagged("OF_Destructible") do addProp(p) end
+	Tags:GetInstanceAddedSignal("OF_Destructible"):Connect(addProp)
+	Tags:GetInstanceRemovedSignal("OF_Destructible"):Connect(function(p) props[p]=nil end)
+	local function addSanct(p) if p:IsA("BasePart") then sanctuaries[p]=true end end
+	for _,p in Tags:GetTagged("OF_Sanctuary") do addSanct(p) end
+	Tags:GetInstanceAddedSignal("OF_Sanctuary"):Connect(addSanct)
+	Tags:GetInstanceRemovedSignal("OF_Sanctuary"):Connect(function(p) sanctuaries[p]=nil end)
+end
+
+-- Sanctuary = any part tagged OF_Sanctuary whose box contains the point. No combat inside.
+local function inSanctuary(pos)
+	for p in sanctuaries do
+		if p.Parent then
+			local l=p.CFrame:PointToObjectSpace(pos)
+			local h=p.Size*.5
+			if math.abs(l.X)<=h.X and math.abs(l.Y)<=h.Y+6 and math.abs(l.Z)<=h.Z then return true end
+		end
+	end
+	return false
+end
+C.inSanctuary=inSanctuary
+
+local function broadcast(kind,at,attacker,victim,reaction,route,power)
+	if not strike then return end
+	local rid=if reaction then Rx.Ids[reaction] or 0 else 0
+	local routeId=Motion.AttackIds[route] or 0
+	for _,p in Players:GetPlayers() do
+		local c=p.Character
+		local root=c and c:FindFirstChild("HumanoidRootPart")
+		if root and (root.Position-at).Magnitude<VIEW then
+			strike:FireClient(p,kind,attacker,victim,rid,at,routeId,power or 1)
+		end
+	end
+end
+C.broadcast=broadcast
+
+local function bladeSamples(s)
+	local out={}
+	for _,f in {0,.5,1} do
+		out[#out+1]={s.oldBase:Lerp(s.base,f),s.oldTip:Lerp(s.tip,f)}
+	end
+	return out
+end
+
+local function victimFrame(vs)
+	local look=V(-math.sin(vs.yaw),0,-math.cos(vs.yaw))
+	return look
+end
+
+local function resolveVictim(att,vic,route,rname,point)
+	local as,vs=att.s,vic.s
+	if S.invulnerable(vs) then return end
+	local push=V(vs.pos.X-as.pos.X,0,vs.pos.Z-as.pos.Z)
+	if push.Magnitude<.05 then push=V(0,0,-1) end
+	push=push.Unit
+	local look=victimFrame(vs)
+	local toAtt=-push
+	local angle=math.deg(math.acos(math.clamp(look:Dot(toAtt),-1,1)))
+	local side=if look:Cross(toAtt).Y>=0 then 1 else -1
+	local vname,vt=S.routeOf(vs)
+	local vroute=vname and Routes.Routes[vname]
+	local at=point
+	-- Parry: precise window, frontal only.
+	if vroute and angle<100 and Routes.parryActive(vname,vt+1/T.Hz) then
+		S.openCounter(vs)
+		S.react(as,"Parried",-push.X,-push.Z,1,1)
+		vs.poise=0
+		broadcast(C.Kind.Parry,at,att.model,vic.model,"Parried",rname,1)
+		return "parry"
+	end
+	local guarding=vroute~=nil and Routes.guarding(vname,vt) and angle<100
+	local damage=route.damage or 0
+	local poiseDamage=route.poise or 0
+	local ctx={angle=angle,side=side,guarding=guarding,airborne=not vs.ground}
+	if guarding then
+		poiseDamage*=.8 damage*=.12
+	end
+	local poise,broken=Rx.poise(vs.poise,poiseDamage,100)
+	vs.poise=poise vs.lastHitClock=vs.clock
+	ctx.poiseBroken=broken
+	local reaction=Rx.select(route.reaction or "Light",ctx)
+	local def=Rx.Defs[reaction]
+	S.react(vs,reaction,push.X,push.Z,1,side)
+	if guarding and reaction~="GuardBreak" then
+		-- Guard stays up: the reaction pushes but must not cancel the guard pose.
+	end
+	if damage>0 and vic.h.Health>0 then vic.h:TakeDamage(damage) end
+	local kind=if reaction=="GuardBreak" then C.Kind.GuardBreak elseif guarding then C.Kind.Guard else C.Kind.Hit
+	broadcast(kind,at,att.model,vic.model,reaction,rname,def.power)
+	if vic.h.Health<=0 then broadcast(C.Kind.Death,at,att.model,vic.model,reaction,rname,1) end
+	-- Attacker feel: tiny hit-stop is cosmetic and sent to clients as def.hitstop; sim never pauses.
+	return "hit"
+end
+
+-- Player vs player / dummy resolution for one attacker.
+local function attackerStep(att,list)
+	local s=att.s
+	local name,elapsed=S.routeOf(s)
+	if not name then att.hitStart=nil return end
+	local route=Routes.Routes[name]
+	if not route or not route.hit then return end
+	local active,box=Routes.hitActive(name,elapsed)
+	if not active then return end
+	if att.hitStart~=s.attackStart then att.hitStart=s.attackStart att.hitSet={} end
+	if att.h.Health<=0 or inSanctuary(s.pos) then return end
+	local samples=bladeSamples(s)
+	local function tryTarget(key,vic)
+		if att.hitSet[key] or vic.h.Health<=0 then return end
+		local vs=vic.s
+		if (vs.pos-s.pos).Magnitude>BROAD+box.reach*T.Length then return end
+		if inSanctuary(vs.pos) then return end
+		local a=vs.pos+V(0,capsuleBottom,0)
+		local b=vs.pos+V(0,capsuleTop,0)
+		local best,bestPoint
+		for _,seg in samples do
+			local base,tip=seg[1],seg[2]
+			if box.reach~=1 then tip=base+(tip-base)*box.reach end
+			local mid,dist=D.closest(base,tip,a,b)
+			if not best or dist<best then best=dist bestPoint=mid end
+		end
+		if best and best<=capsuleRadius+box.radius then
+			att.hitSet[key]=true
+			resolveVictim(att,vic,route,name,bestPoint)
+		end
+	end
+	for _,other in list do
+		if other~=att then tryTarget(other.player,other) end
+	end
+	for m,t in targets do
+		tryTarget(m,t)
+	end
+	-- destructible props: closest approach of any blade sample to the prop's centre
+	local heavy=route.class=="heavy" or route.class=="finisher"
+	for p,st in props do
+		if st.hp>0 and p.Parent and not att.hitSet[p] and (p.Position-s.pos).Magnitude<BROAD+box.reach*T.Length+p.Size.Magnitude then
+			local reach=p.Size.Magnitude*.5
+			for _,seg in samples do
+				local _,dist=D.closest(seg[1],seg[2],p.Position,p.Position)
+				if dist<=reach*.8+.5 then
+					att.hitSet[p]=true
+					st.hp-=if heavy then 2 else 1
+					if st.hp<=0 then
+						p.Transparency=1 p.CanCollide=false p.CanQuery=false
+						st.restore=os.clock()+PROP_RESPAWN
+						broadcast(C.Kind.Prop,p.Position,att.model,att.model,nil,name,math.clamp(reach/1.5,.5,2))
+					else
+						broadcast(C.Kind.Hit,p.Position,att.model,att.model,"LightHit",name,.6)
+					end
+					break
+				end
+			end
+		end
+	end
+end
+
+local function propUpkeep()
+	local t=os.clock()
+	for p,st in props do
+		if st.hp<=0 and t>=st.restore and p.Parent then
+			st.hp=st.max p.Transparency=st.trans p.CanCollide=st.solid p.CanQuery=true
+		end
+	end
+end
+local function targetUpkeep(dt,now)
+	propUpkeep()
+	for m,t in targets do
+		if not m.Parent then targets[m]=nil continue end
+		local s=t.s
+		-- Dummies are anchored fixtures: they run the same reaction sampler to move, then return home.
+		if S.reactionOf(s) then
+			s.clock+=1
+			local react,rt,def=S.reactionOf(s)
+			if react then
+				local speed,yaw=Rx.sample(react,rt+1/T.Hz*.5,1/T.Hz,s.reactPower,s.reactSide)
+				s.pos+=V(s.reactDirX,0,s.reactDirZ)*speed/T.Hz
+				s.yaw+=yaw/T.Hz
+				t.root.CFrame=CFrame.new(s.pos)*CFrame.Angles(0,s.yaw,0)
+			end
+			t.regen=now+3
 		else
-			if not ctx.grounded then return "Plunge",input end
-			if ctx.counter and ctx.recentParry then return "Riposte",input end
-			if ctx.dashAge and ctx.dashAge<=R.DashWindow then return "Heavy",input end
-			return "Overhead",input
+			s.clock+=1
+			if t.regen>0 and now>t.regen then
+				t.root.CFrame=t.home t.h.Health=t.max t.regen=0
+				local _,yaw=t.home:ToOrientation()
+				s.pos=t.home.Position s.yaw=yaw s.poise=0 s.invulnUntil=0
+			end
 		end
 	end
-	return Motion.AttackOrder[id],nil
 end
 
--- Can `name` begin right now?  elapsed is seconds since current route start.
--- Returns ok, bufferable.  bufferable=true means "not yet, but remember it".
-function R.canStart(current,elapsed,name,edge,ctx)
-	local to=R.Routes[name]
-	if not to then return false,false end
-	if not current then
-		-- from idle: nothing blocks except global cooldown (handled by caller)
-		return true,false
+-- Entry point: list = Match.server.luau record list (each has .s, .player, .model, .h)
+function C.step(list,now)
+	for _,att in list do
+		if att.h.Health>0 then attackerStep(att,list) end
 	end
-	local cur=R.Routes[current]
-	if elapsed>=cur.total then return true,false end
-	-- explicit edge (from resolve) or legacy name match in follow list
-	local e=edge
-	if not e then
-		for _,f in cur.follow do if f.go==name then e=f break end end
+	targetUpkeep(1/T.Hz,now)
+end
+return C
+
+end,
+["ServerStorage/ContactChecks"]=function(script,require)
+-- Contact and protocol regression checks. Each group is isolated and reports
+-- its own failure instead of stopping the remaining checks.
+local V = Vector3.new
+
+return function(S, P, C)
+	local results = {}
+	local function group(name, run)
+		local ok, err = pcall(run)
+		table.insert(results, { name = name, ok = ok, error = if ok then nil else tostring(err) })
 	end
-	if e then
-		if e.needs=="counter" and not ctx.counter then return false,false end
-		if elapsed>=e.from and elapsed<=e.to then return true,false end
-		if elapsed<e.from and e.from-elapsed<=R.BufferLead then return false,true end
-		return false,false
+	local function intent(fields)
+		local i = { move=V(0,0,0), yaw=0, attack=0, up=0,
+			step=false, jump=false, sprint=false, fly=false }
+		for k, v in fields or {} do i[k] = v end
+		return i
 	end
-	-- Defensive cancels out of recovery only (never out of anticipation/strike).
-	if (name=="Block" or name=="Parry") and elapsed>=cur.followEnd and elapsed<cur.total then
-		return true,false
+	local function rec(now)
+		return { seq=0, stamp=now-.1, recv=now, budget=12, input=intent() }
 	end
-	return false,false
+	local function accept(Pmod, r, now, seq, stamp, i)
+		return Pmod.accept(r, now, seq, stamp, i)
+	end
+
+	group("sweep high speed crossing", function()
+		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05)
+		assert(hit ~= nil, "crossing sweep missed blades")
+		assert(hit.time >= 0 and hit.time <= 1, "hit time outside frame")
+		assert(typeof(hit.point) == "Vector3" and typeof(hit.normal) == "Vector3", "missing contact geometry")
+		assert(math.abs(hit.normal.Magnitude-1) < 1e-4, "contact normal is not unit length")
+	end)
+
+	group("sweep start overlap", function()
+		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,-1,0),V(0,1,0),V(0,-1,0),V(0,1,0),.1)
+		assert(hit ~= nil and hit.time >= 0 and hit.time <= 1, "initial overlap not reported")
+	end)
+
+	group("sweep separated gap", function()
+		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,2,-3),V(0,2,3),V(0,2,-3),V(0,2,3),.1)
+		assert(hit == nil, "separated blades reported contact")
+	end)
+
+	group("sweep parallel and degenerate inputs", function()
+		local parallel = C.sweep(V(0,0,0),V(2,0,0),V(0,0,0),V(2,0,0),
+			V(0,.2,0),V(2,.2,0),V(0,.2,0),V(2,.2,0),.1)
+		assert(parallel == nil, "parallel separated blades reported contact")
+		local point = C.sweep(V(0,0,0),V(0,0,0),V(0,0,0),V(0,0,0),
+			V(0,1,-2),V(0,1,-2),V(0,-1,2),V(0,-1,2),.05)
+		assert(point == nil or (point.time >= 0 and point.time <= 1), "degenerate result has invalid time")
+	end)
+
+	group("sweep repeated input stability", function()
+		local args = { V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05 }
+		local a = C.sweep(table.unpack(args))
+		local b = C.sweep(table.unpack(args))
+		assert((a == nil) == (b == nil), "repeated result presence differed")
+		if a then
+			assert(math.abs(a.time-b.time) < 1e-6, "repeated hit time differed")
+			assert((a.point-b.point).Magnitude < 1e-5, "repeated contact point differed")
+			assert((a.normal-b.normal).Magnitude < 1e-5, "repeated normal differed")
+		end
+	end)
+
+	group("protocol rejects stale, future, NaN and malformed packets", function()
+		local now, valid = 10, intent()
+		local cases = {
+			{ seq=1, stamp=now-1, input=valid },
+			{ seq=1, stamp=now+.2, input=valid },
+			{ seq=0/0, stamp=now, input=valid },
+			{ seq=1, stamp=now, input={ move=V(0,0,0), aim=V(0,0,0), yaw=0,
+				attack=0, up=0, step=false, jump=false, sprint=false,
+				fly=false, aim=V(1,0,0), active=4, pos=V(1e6,1e6,1e6), vitality=0, impulse=V(1e6,0,0) } },
+		}
+		for _, c in cases do
+			local r = rec(now)
+			assert(accept(P,r,now,c.seq,c.stamp,c.input) == nil, "malicious packet accepted")
+		end
+	end)
+
+	group("protocol rejects replay and duplicate sequence", function()
+		local now, r, i = 10, rec(10), intent()
+		assert(accept(P,r,now,1,now,i) == true, "valid packet rejected")
+		assert(accept(P,r,now,1,now,i) == nil, "duplicate sequence accepted")
+		assert(accept(P,r,now,1,now-.01,i) == nil, "replayed sequence accepted")
+	end)
+
+	group("protocol token budget rate limit", function()
+		local now, r, i = 10, rec(10), intent()
+		local accepted = 0
+		for seq=1,20 do if accept(P,r,now,seq,now,i) then accepted += 1 end end
+		assert(accepted == 12, "initial token budget did not limit burst")
+		assert(accept(P,r,now+.1,21,now+.1,i) == true, "reasonable refill did not permit input")
+	end)
+
+	group("preset swing preserves bounded blade momentum", function()
+		local s=S.new(V(0,3,0),0)
+		S.step(s,intent({attack=S.AttackIds.Draw}),nil)
+		for _=1,8 do S.step(s,intent(),nil) end
+		local before=s.omega
+		assert(before.Magnitude>0 and s.lastAttackId==S.AttackIds.Draw, "preset did not accelerate the blade")
+		for _=1,8 do S.step(s,intent(),nil) end
+		assert(s.omega.Magnitude>0 and s.omega.Magnitude<=S.MaxOmega+1e-5, "blade momentum was lost or unbounded")
+	end)
+
+	group("protocol pack and unpack roundtrip", function()
+		local s = S.new(V(2,4,-3),.4)
+		for _=1,20 do S.step(s,intent({attack=1}),nil) end
+		local copy = P.unpack(P.pack(s))
+		assert((copy.pos-s.pos).Magnitude < .01, "position roundtrip changed")
+		assert((copy.vel-s.vel).Magnitude < .01, "velocity roundtrip changed")
+		assert((copy.omega-s.omega).Magnitude < .01, "omega roundtrip changed")
+		assert((copy.aim-s.aim).Magnitude < .01 and (copy.swingFrom-s.swingFrom).Magnitude < .01, "aim path roundtrip changed")
+		assert(copy.attackId==s.attackId and copy.lastAttackId==s.lastAttackId and copy.attackStart==s.attackStart, "preset state changed")
+		assert(copy.active==1 and copy.flight==s.flight and copy.weaponDrawn==s.weaponDrawn, "owner or equipment state changed")
+	end)
+
+	group("persistent contact remains inert at rest",function()
+		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
+		local previous
+		for j=1,180 do
+			local hit=C.check(a,b,previous)
+			assert(hit and hit.age==j and hit.new==(j==1) and hit.impulse.Magnitude==0)
+			previous=hit
+		end
+	end)
+	group("opposed contact transfers bounded momentum",function()
+		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
+		a.oldBase-=Vector3.zAxis a.oldTip-=Vector3.zAxis
+		local c=C.check(a,b,nil)
+		assert(c and c.impulse.Magnitude>.01)
+		C.respond(a,c.point,c.impulse) C.respond(b,c.point,-c.impulse)
+		assert((a.vel+b.vel).Magnitude<.001 and a.omega.Magnitude<=14)
+	end)
+	group("consume exact input order once per tick",function()
+		local r=rec(4) r.pending={} r.applied=0
+		local first=intent({jump=true,up=1})
+		assert(P.enqueue(r,4,2,4,intent({sprint=true}),first))
+		assert(r.applied==0)
+		local a=P.consume(r,4)
+		assert(a.jump and a.up==0 and r.applied==1)
+		local b=P.consume(r,4.02)
+		assert(not b.jump and b.sprint and r.applied==2)
+		assert(not P.enqueue(r,4.03,3,4.03,intent(),first))
+		assert(P.consume(r,4.04).sprint and r.applied==2)
+	end)
+	group("crossing blades cannot rebound twice on separation",function()
+		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
+		a.base=V(-1,0,.15) a.tip=V(1,0,.15)
+		a.oldBase=V(-1,0,-.32) a.oldTip=V(1,0,-.32)
+		b.base=V(0,-1,0) b.tip=V(0,1,0) b.oldBase=b.base b.oldTip=b.tip
+		local first=C.check(a,b,nil)
+		assert(first and first.new and first.impulse.Magnitude>.01)
+		a.oldBase=a.base a.oldTip=a.tip
+		a.base+=V(0,0,.31) a.tip+=V(0,0,.31)
+		local after=C.check(a,b,first)
+		assert(not after or after.impulse.Magnitude==0)
+	end)
+	return results
+end
+end,
+["ServerStorage/MotionChecks"]=function(script,require)
+-- Offline fixed-dt replay against the same pose modules and world plane used by the lab.
+return function(root)
+	local Rig,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
+	local stats={}
+	for _,hz in {30,60,120} do
+		local dt=1/hz
+		local storage=Instance.new("Folder")
+		local model=game.ServerStorage.OF_LabRig:Clone()
+		model.Parent=storage
+		local rig=Rig.new(model)
+		local s=S.new(Vector3.new(12,3,12),0)
+		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
+		L.init(a)
+		local slip,support,rate,ms,dist,maxGap=0,0,0,0,0,0
+		local function advance(i)
+			local intent={move=Vector3.zero,yaw=0}
+			if i>=60 and i<135 then intent.move=-Vector3.zAxis end
+			if i>=135 and i<210 then intent.move=-Vector3.zAxis intent.sprint=true end
+			if i>=240 and i<291 then intent.yaw=1.38 end
+			if i==300 then intent.step=true intent.move=Vector3.xAxis end
+			if i==360 then intent.jump=true end
+			if i==420 or i==540 then intent.attack=S.AttackIds.Cross end
+			local prior=s.attackStart
+			S.step(s,intent,nil)
+			if s.attackStart~=prior and s.attackId>0 then M.start(a.state,S.AttackOrder[s.attackId],i/60,{force=true}) end
+		end
+		local tick=0
+		local start=os.clock()
+		for f=1,hz*10 do
+			local t=f*dt
+			while tick<math.floor(t*60+.001) do tick+=1 advance(tick) end
+			a.frame=S.root(s)+s.vel*(t-tick/60)
+			L.update(a,dt,t)
+			slip=math.max(slip,a.drift)
+			rate=math.max(rate,a.rig.peakRate)
+			if a.planted>0 then support+=1 end
+			local gap=(a.rig.goals.R*Vector3.new(0,-.335*a.rig.j.R.Part1.Size.Y,0)-s.grip-(a.frame.Position-s.pos)).Magnitude
+			maxGap=math.max(maxGap,gap)
+			assert(a.com.Magnitude<200 and a.pelvis.Magnitude<200)
+		end
+		ms=(os.clock()-start)*1000/(hz*10)
+		table.insert(stats,{hz=hz,meanMs=ms,slip=slip,angular=rate,lockFrames=support,stepCount=a.stepCount,corrections=a.corrected,maxGripGap=maxGap,finish=s.pos})
+		rig:destroy() storage:Destroy()
+	end
+	return stats
+end
+end,
+["ServerStorage/OneFrameGuide"]=function(script,require)
+-- Studio reference. This module has no gameplay effects.
+return [==[
+# ONE FRAME · R6 laboratory
+
+Play in the existing Studio session. All movement and review are designed for the native StarterCharacter. Use a single local client for inspection. This place is a development build.
+
+## Desktop controls
+
+| Input | Action |
+| --- | --- |
+| Mouse | Orbit manually |
+| WASD and Shift | Travel and sprint |
+| Left mouse | Draw if sheathed; cross swing if drawn |
+| 1, 2, 3, 4 | Reverse, overhead, rising, diagonal swings |
+| E, R, Z, X, C | Thrust, heavy, lunge, turning, aerial swings |
+| G, V | Block pose, parry pose |
+| B | Sheathe sword |
+| Mouse wheel | Zoom |
+| Q | Directional Flash Step or aerial Sky Step when burst allows |
+| Space | Jump or ascend in flight |
+| F and left Control | Toggle flight and descend |
+| Left Alt | Release or recapture the pointer |
+| F4 | Open or close previews, tuning and diagnostics |
+
+The temporary test sword uses a configurable two-handed grip. Buttons select authored swing poses; the server simulates the blade along each preset trajectory with bounded torque. There is no direct limb steering, target lock or automatic defensive interception. Transfers, unarmed damage and elimination remain unfinished.
+
+## Review
+
+The Anchor on the center circle holds a stationary blade. Use the preset keys to review authored trajectories and physical contact. Inspect → Velocity and balance shows body direction, support normals, motion vectors and transient contact vectors. Inspect → Tip path plots recent samples. The HUD shows the current swing, burst, exertion, projected leg drift, estimated frame rate and local script time.
+
+Heavy and the other named actions are Studio-only visual studies. They cannot report hits to the server. The test sword and connected fabric rig exist in Play only. Effects start disabled. No gear template is needed.
+
+See docs/CURRENT_STATE.md for remaining work and docs/TEST_MATRIX.md for reproducible tests. The offline viewer in ONE FRAME - R6 Review/index.html includes stationary angles, adjustable playback speed, frame stepping and note export. The six short main videos each show normal and half-speed playback.
+]==]
+end,
+["ServerStorage/OneFrameLab"]=function(script,require)
+-- Private Studio fixture. Built only on Play, completely absent in released servers.
+local Lab={}
+local CF,A,V,RGB=CFrame.new,CFrame.Angles,Vector3.new,Color3.fromRGB
+local deck,ink,teal,amber,white=RGB(39,53,64),RGB(24,35,46),RGB(71,195,181),RGB(237,142,71),RGB(200,213,207)
+function Lab.start()
+	local map=Instance.new("Model")
+	map.Name="ONE FRAME  |  R6 Studio Lab"
+	map.Parent=workspace
+	local function box(name,cf,size,color,solid,mat)
+		local p=Instance.new("Part")
+		p.Name=name p.Size=size p.Anchored=true p.CFrame=cf
+		p.Color=color p.Material=mat or Enum.Material.SmoothPlastic
+		p.CanCollide=solid==true p.CanQuery=solid==true p.CanTouch=false
+		p.CastShadow=solid==true p.Parent=map
+		return p
+	end
+	local function strip(x,z,w,d,color)
+		return box("Inlay",CF(x,1.018,z),V(w,.025,d),color)
+	end
+	local function mark(x,z,w,d,text,color)
+		local p=box("Mark",CF(x,1.047,z)*A(0,math.pi*.5,0),V(d,.016,w),deck)
+		local s=Instance.new("SurfaceGui")
+		s.Face=Enum.NormalId.Top s.SizingMode=Enum.SurfaceGuiSizingMode.PixelsPerStud
+		s.PixelsPerStud=36 s.Parent=p
+		local l=Instance.new("TextLabel")
+		l.Rotation=180 l.BackgroundTransparency=1 l.Size=UDim2.fromScale(1,1)
+		l.Font=Enum.Font.GothamBold l.TextScaled=true l.Text=text l.TextColor3=color
+		l.Parent=s
+	end
+	local function circle(x,z,r,col)
+		local count=40
+		for i=1,count do
+			local cf=CF(x,1.027,z)*A(0,math.pi*2*i/count,0)*CF(0,0,r)
+			box("Arc",cf,V(2*r*math.tan(math.pi/count)+.015,.02,.093),col)
+		end
+	end
+	box("Practice floor",CF(0,.49,-22),V(84,1.02,80),deck,true,Enum.Material.Concrete)
+	for i=-4,4 do strip(i*9,-22,.042,79,ink) end
+	for i=-6,1 do strip(0,i*9,83,.042,ink) end
+	strip(0,0,12.15,12.15,ink)
+	mark(0,-3.9,9,1.25,"O N E   F R A M E",white)
+	mark(0,3.78,6,.73,"R 6    /    M O T I O N",teal)
+	for _,x in {-5.5,5.5} do strip(x,0,.09,11,teal) end
+	circle(0,-20,10.1,white) circle(0,-20,9.73,teal)
+	circle(-21,-19,7.7,amber)
+	mark(0,-8.5,8.7,.93,"01     /     STRIKE",teal)
+	mark(-21,-9.76,10.8,1.03,"02     /     DEFLECT",amber)
+	mark(25,3,9,.95,"03     /     SPRINT",white)
+	mark(-13,-32,9,.96,"04     /     ASCENT",white)
+	for _,side in {-1,1} do
+		strip(11*side,-20,.078,22,ink)
+		box("Rail",CF(13*side,1.35,-42),V(.45,.72,28),ink,true)
+		for j=1,5 do
+			local x,z=side*(9+6*j),-51
+			if x>18 and x<32 then continue end
+			box("Pylon",CF(x,4.08,z),V(1.2,6.16,1.2),ink,true)
+			box("Band",CF(x,6.02,z),V(1.23,.38,1.23),side<0 and amber or teal)
+		end
+	end
+	box("Sprint track",CF(25,.49,-63),V(13,1.023,128),ink,true,Enum.Material.Asphalt)
+	for _,x in {19,31} do strip(x,-63,.144,127,teal) end
+	for n=1,12 do
+		local z=-10*n
+		strip(25,z,11.8,.083,n%5==0 and amber or white)
+		mark(29,z+1,1.81,.69,tostring(10*n),white)
+	end
+	for i=1,6 do
+		local h=i*.43
+		box("Step",CF(-13,1+h*.5,-33.5-2.28*i),V(8,h,2.28),i%2==0 and RGB(96,99,103) or RGB(112,116,121),true,Enum.Material.Rock)
+	end
+	box("Slope",CF(-22,2.1,-41)*A(math.rad(11),0,math.rad(4)),V(7,.35,14),RGB(153,111,71),true,Enum.Material.WoodPlanks)
+	local function dummy(name,x,z,scale,color)
+		local model=game.ServerStorage.OF_LabRig:Clone()
+		model.Name=name
+		model:ScaleTo(scale)
+		model["Body Colors"].TorsoColor3=color
+		model.HumanoidRootPart.Anchored=true
+		model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
+		for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
+		model:PivotTo(CF(x,1+3*scale,z)*A(0,math.pi,0))
+		model.Parent=map model:AddTag("OF_Dummy") if name~="Traverse" then model:AddTag("OF_Target") end
+		return model
+	end
+	dummy("Anchor",0,-16,1,RGB(45,122,129))
+	dummy("Counter",-21,-19,1.13,RGB(141,67,38))
+	local runner=dummy("Traverse",0,-26,.87,RGB(80,91,113))
+	local time=0
+	local conn
+	conn=game:GetService("RunService").Heartbeat:Connect(function(dt)
+		if not runner.Parent then conn:Disconnect() return end
+		time+=dt
+		local angle=time*1.32
+		runner:PivotTo(CF(7*math.sin(angle),3.61,-26)*A(0,math.pi-.58*math.cos(angle),0))
+	end)
+end
+return Lab
+end,
+["ServerStorage/PeerChecks"]=function(script,require)
+-- Synthetic multi-actor checks for the server simulation and contact broad phase.
+-- Timings exclude networking, replication, rendering, and Roblox scheduler work.
+
+return function(root)
+	local S = require(root.Simulation)
+	local P = require(root.Protocol)
+	local C = require(root.Contact)
+	local results = {}
+	local function run(name, callback)
+		local started = os.clock()
+		local ok, value = pcall(callback)
+		local row = { name=name, ok=ok, seconds=os.clock()-started }
+		if not ok then row.error=tostring(value) elseif type(value)=="table" then
+			for k,v in value do row[k]=v end
+		end
+		table.insert(results,row)
+	end
+	local V = Vector3.new
+	local function input(attack,move,yaw)
+		return {move=move or V(0,0,0),attack=attack or 0,yaw=yaw or 0,up=0,step=false,jump=false,sprint=false,fly=false}
+	end
+	local function actor(id, pos)
+		return { player={UserId=id}, s=S.new(pos,0), recv=os.clock(), seq=0,
+			stamp=os.clock(), budget=12, input=input() }
+	end
+	local function pairKey(a,b)
+		if a < b then return tostring(a).."/"..tostring(b) end
+		return tostring(b).."/"..tostring(a)
+	end
+	local function finiteVec(v)
+		return typeof(v)=="Vector3" and v.X==v.X and v.Y==v.Y and v.Z==v.Z
+			and v.Magnitude < 1e8
+	end
+	local function packet(actorRow, now, seq, i)
+		return P.accept(actorRow,now,seq,now,i)
+	end
+
+	run("mirrored crossing, hold, and disengage", function()
+		local a,b=actor(101,V(-1.4,3,0)),actor(202,V(1.4,3,0))
+		local cache={} local events,hold,final=0,0,0
+		for tick=1,240 do
+			local attackA=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Cross elseif tick==165 then S.AttackIds.Reverse else 0
+			local attackB=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Reverse elseif tick==165 then S.AttackIds.Cross else 0
+			S.step(a.s,input(attackA),nil)
+			S.step(b.s,input(attackB),nil)
+			cache=C.tick({a,b},cache)
+			for id,c in cache do
+				assert(id==pairKey(a.player.UserId,b.player.UserId),"unordered or incorrect pair key")
+				assert(finiteVec(c.impulse),"nonfinite impulse")
+				if c.new then events+=1 end
+				hold=math.max(hold,c.age) final=tick
+			end
+		end
+		assert(events>0 and hold>=2 and final<240,"preset swings did not contact or disengage")
+		assert(finiteVec(a.s.vel) and finiteVec(b.s.vel),"nonfinite actor velocity")
+		return {episodes=events,longest=hold,releasedAfter=final}
+	end)
+
+	run("sequence variation and respawn pair-cache isolation", function()
+		local oldA,oldB=actor(303,V(0,3,0)),actor(404,V(0,3,0))
+		local cache={ [pairKey(303,404)]={age=8,normal=V(1,0,0)} }
+		local now=os.clock()
+		for seq=1,6 do
+			local at=now+(seq-1)/60
+			assert(packet(oldA,at,seq,input(seq==1 and 1 or 0)),"valid sequence rejected")
+		end
+		local freshA,freshB=actor(505,V(0,3,0)),actor(606,V(0,3,0))
+		assert(cache[pairKey(505,606)]==nil,"respawn pair inherited previous cache")
+		local contacts=C.tick({freshA,freshB},cache)
+		for id,c in contacts do
+			assert(id==pairKey(505,606),"respawn emitted stale actor pair")
+			assert(not c.impulse or finiteVec(c.impulse),"respawn collision impulse invalid")
+		end
+		return { retainedOldPair=cache[pairKey(303,404)]~=nil }
+	end)
+
+	local function loadCase(count, dense)
+		local actors={}
+		local cols=math.ceil(math.sqrt(count))
+		for n=1,count do
+			local x=((n-1)%cols)*32
+			local z=math.floor((n-1)/cols)*32
+			if dense then x=((n-1)%4)*2; z=math.floor((n-1)/4)*2 end
+			actors[n]=actor(10000+n,V(x,3,z))
+		end
+		local cache,elapsed,distinct={}, {}, {}
+		for tick=1,120 do
+			local start=os.clock()
+			for n,a in ipairs(actors) do
+				local sway=(tick%12)*.002
+				S.step(a.s,input(tick%60==1 and S.AttackIds.Cross or 0,V(sway,0,.35)),nil)
+			end
+			local contacts=C.tick(actors,cache)
+			for id,c in contacts do
+				distinct[id]=true
+				assert(id==id:match("^%d+/%d+$"),"pair key is not ordered numeric IDs")
+				assert(not c.impulse or finiteVec(c.impulse),"nonfinite impulse")
+				assert(not c.impulse or c.impulse.Magnitude<=20.001,"impulse exceeded contact bound")
+				end
+			cache=contacts
+			elapsed[tick]=(os.clock()-start)*1000
+		end
+		table.sort(elapsed)
+		local total=0 for _,ms in elapsed do total+=ms end
+		local distinctCount=0 for _ in distinct do distinctCount+=1 end
+		return { synthetic=true, actorCount=count, ticks=120, dense=dense==true,
+			meanMilliseconds=total/#elapsed, maxMilliseconds=elapsed[#elapsed],
+			distinctPairContacts=distinctCount, contactedPairsCached=(function() local n=0 for _ in cache do n+=1 end return n end)(),
+			networkIncluded=false }
+	end
+
+	run("24 actor spatial-cell synthetic load",function() return loadCase(24,false) end)
+	run("32 actor spatial-cell synthetic load",function() return loadCase(32,false) end)
+	run("bounded dense 24 actor synthetic load",function() return loadCase(24,true) end)
+	return results
+end
+end,
+["ServerStorage/SimulationChecks"]=function(script,require)
+-- Pure, deterministic regression checks for the simulation module.
+-- Each case is isolated so one failure does not hide later results.
+local V = Vector3.new
+
+local function near(a, b, epsilon)
+	return math.abs(a - b) <= (epsilon or 1e-5)
 end
 
-function R.canDash(current,elapsed)
-	if not current then return true end
-	local cur=R.Routes[current]
-	if not cur then return true end
-	return elapsed>=cur.total or elapsed>=cur.dashCancel and elapsed>=cur.followEnd
+local function sameVector(a, b, epsilon)
+	epsilon = epsilon or 1e-5
+	return (a - b).Magnitude <= epsilon
 end
 
--- Movement: returns speed along facing (studs/s), accel, brake for the current time.
-function R.movement(name,elapsed)
-	local r=R.Routes[name]
-	local m=r and r.move
-	if not m or m.distance==0 then return nil end
-	local dur=m.to-m.from
-	if elapsed<m.from or elapsed>m.to or dur<=0 then return 0,m.accel,m.brake,m.distance end
-	local u=(elapsed-m.from)/dur
-	local v=m.distance/dur*shapes[m.shape](u)
-	return v,m.accel,m.brake,m.distance
+return function(S)
+	local results = { cases = {}, passed = 0, failed = 0 }
+	local function case(name, callback)
+		local started = os.clock()
+		local ok, err = pcall(callback)
+		local elapsed = os.clock() - started
+		local row = { name = name, ok = ok, seconds = elapsed }
+		if not ok then row.error = tostring(err)
+		results.failed += 1 else results.passed += 1 end
+		table.insert(results.cases, row)
+	end
+	local function fresh()
+		return S.new(V(0, 3, 0), 0)
+	end
+	local function replay()
+		local s = fresh()
+		for i = 1, 120 do
+			S.step(s, {
+				move = (i < 40 and V(0, 0, -1) or V(1, 0, 0)),
+				yaw = i < 60 and 0.2 or -0.15,
+				attack = if i % 48 == 1 then 1 + math.floor(i / 48) % S.AttackCount else 0,
+			}, nil)
+		end
+		return s
+	end
+
+	case("deterministic repeated input", function()
+		local a, b = replay(), replay()
+		assert(sameVector(a.pos, b.pos), "position diverged")
+		assert(sameVector(a.vel, b.vel), "velocity diverged")
+		assert(sameVector(a.omega, b.omega), "angular velocity diverged")
+		assert(sameVector(a.aim, b.aim), "aim diverged")
+		assert(a.active == b.active and a.burst == b.burst, "state diverged")
+	end)
+
+	case("preset swings keep bounded angular velocity", function()
+		local s=fresh()
+		S.step(s,{attack=S.AttackIds.Draw},nil)
+		for _=1,120 do S.step(s,{attack=0},nil) end
+		assert(s.weaponDrawn, "draw preset did not equip the sword")
+		for id=1,S.AttackIds.Draw-1 do
+			S.step(s,{attack=id},nil)
+			for _=1,90 do
+				S.step(s,{attack=0},nil)
+				assert(s.omega.Magnitude<=S.MaxOmega+1e-5,"swing exceeded omega limit")
+			end
+			assert(s.lastAttackId==id and s.active==1,"preset did not own the weapon")
+		end
+	end)
+
+	case("left click draws once, then starts the cross swing", function()
+		local s=fresh()
+		S.step(s,{attack=S.AttackIds.Cross},nil)
+		assert(s.lastAttackId==S.AttackIds.Draw and not s.weaponDrawn,"first click did not draw")
+		for _=1,120 do S.step(s,{attack=0},nil) end
+		assert(s.weaponDrawn,"draw did not complete")
+		S.step(s,{attack=S.AttackIds.Cross},nil)
+		assert(s.lastAttackId==S.AttackIds.Cross,"second click did not cross-swing")
+	end)
+
+	case("Light intent draws once, then starts the first combo route", function()
+		local s=fresh()
+		S.step(s,{attack=S.Intents.Light},nil)
+		assert(s.lastAttackId==S.AttackIds.Draw,"first Light did not draw")
+		for _=1,160 do S.step(s,{attack=0},nil) end
+		S.step(s,{attack=S.Intents.Light},nil)
+		assert(s.lastAttackId==S.AttackIds.Cross,"Light did not resolve to Cross")
+	end)
+
+	case("Strong intent resolves to a heavy route and a reaction cancels it", function()
+		local s=fresh()
+		S.step(s,{attack=S.AttackIds.Draw},nil)
+		for _=1,160 do S.step(s,{attack=0},nil) end
+		S.step(s,{attack=S.Intents.Strong},nil)
+		assert(s.lastAttackId~=0 and s.active==1,"Strong did not start a route")
+		S.react(s,"LightHit",0,1,1,0)
+		for _=1,3 do S.step(s,{attack=S.Intents.Light},nil) end
+		assert(S.reactionOf(s),"reaction not active")
+	end)
+
+	case("direct joint and aim fields do not steer", function()
+		local a,b=fresh(),fresh()
+		for i=1,90 do
+			local packet={move=V(0,0,-1),yaw=.2,attack=0}
+			S.step(a,packet,nil)
+			S.step(b,{move=packet.move,yaw=packet.yaw,attack=packet.attack,aim=V(2,1,1),active=4,drive=true},nil)
+		end
+		assert(sameVector(a.aim,b.aim) and a.active==1 and b.active==1, "untrusted limb fields affected the simulation")
+	end)
+
+	case("sustained flight does not spend burst", function()
+		local s = fresh()
+		s.burst=0
+		local burst = s.burst
+		for _ = 1, 180 do S.step(s, { fly = true, up = 1 }, nil) end
+		assert(s.flight == true, "flight did not remain enabled")
+		assert(s.burst >= burst and s.pos.Y>40, "flight consumed burst")
+	end)
+
+	case("vitality never heals", function()
+		local s = fresh()
+		s.vitality=42
+		local prior = s.vitality
+		for _ = 1, 300 do
+			S.step(s, { move = V(0, 0, -1), sprint = true, drive = true }, nil)
+			assert(s.vitality <= prior + 1e-6, "vitality increased")
+			prior = s.vitality
+		end
+	end)
+
+	case("jump transitions into step", function()
+		local s = fresh()
+		S.step(s, { jump = true }, nil)
+		local jumped = s.pos.Y > 3 or s.vel.Y > 0
+		S.step(s, {step=true, move=V(1,0,0)}, nil)
+		assert(jumped, "jump pulse had no effect")
+		assert(s.step == 1 and not s.ground, "step state missing after jump transition")
+	end)
+
+	case("step pulse respects cooldown", function()
+		local s = fresh()
+		S.step(s, { step = true }, nil)
+		local initial = s.step
+		local initialBurst = s.burst
+		local control=S.copy(s)
+		S.step(control, {}, nil)
+		S.step(s, { step = true }, nil)
+		assert(sameVector(s.pos, control.pos) and near(initialBurst,s.burst), "repeated pulse retriggered within cooldown")
+		assert(s.step == initial, "step state retriggered within cooldown")
+	end)
+
+	case("24 states repeated 60 Hz performance", function()
+		local states = {}
+		for i = 1, 24 do states[i] = fresh() end
+		local started = os.clock()
+		for frame = 1, 600 do
+			for i, s in ipairs(states) do
+				S.step(s, { move = V(0, 0, -1), yaw = 0.01 * (i % 5), drive = frame % 2 == 0 }, nil)
+			end
+		end
+		results.performance = {
+			states = #states,
+			framesPerState = 600,
+			steps = #states * 600,
+			seconds = os.clock() - started,
+		}
+	end)
+
+	return results
+end
+end,
+["ServerStorage/StrideChecks"]=function(script,require)
+-- Offline real pose graph. Report sagittal angles in degrees with positive toward travel.
+return function(root)
+	local R,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
+	local results={}
+	for _,hz in {30,60,120} do
+		local model=game.ServerStorage.OF_LabRig:Clone()
+		local rig=R.new(model)
+		local s=S.new(Vector3.new(10,3,10),0)
+		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
+		L.init(a)
+		local info={fps=hz,front=0,back=0,split=0,drift=0,peak=0,avg=0,samples=0,walk=0,height=0,under=0}
+		local dt,tick=1/hz,0
+		local function pitch(k)
+			local cf=rig.goals[k]
+			return math.deg(math.atan2(cf.UpVector.Z,cf.UpVector.Y))
+		end
+		for f=1,hz*4 do
+			local t=f*dt
+			while tick<math.floor(t*60+.0001) do
+				tick+=1
+				S.step(s,{move=tick<193 and -Vector3.zAxis or Vector3.zero,sprint=tick>=60},nil)
+			end
+			a.frame=S.root(s)+s.vel*(t-tick/60)
+			L.update(a,dt,t)
+			local right,left=pitch("RF"),pitch("LF")
+			info.drift=math.max(info.drift,a.drift)
+			if t>.3 and t<.95 then info.walk=math.max(info.walk,math.abs(right-left)) end
+			if t>1.5 and t<3.16 then
+				info.front=math.max(info.front,right,left)
+				info.back=math.min(info.back,right,left)
+				info.split=math.max(info.split,math.abs(right-left))
+				info.avg+=math.abs(right-left) info.samples+=1
+				info.peak=math.max(info.peak,rig.peakRate)
+				for _,k in {"RF","LF"} do
+					local cf=rig.goals[k]
+					local clearance=cf.Y-cf.UpVector.Y-.5*(math.abs(cf.RightVector.Y)+math.abs(cf.LookVector.Y))
+					info.under=math.min(info.under,clearance) info.height=math.max(info.height,clearance)
+				end
+			end
+		end
+		info.avg/=info.samples
+		info.braked=a.mode=="Idle" and a.planted==2
+		info.finish=s.pos.Z
+		rig:destroy() model:Destroy()
+		table.insert(results,info)
+	end
+	return results
+end
+end,
+["ServerStorage/TerrainChecks"]=function(script,require)
+-- Run in Studio's server during Play. Read-only world probes.
+return function()
+	local S=require(game.ReplicatedStorage.OneFrame.Simulation)
+	local v=Vector3.new
+	local tests={}
+	local function check(name,initial,dir,frames,expected)
+		local s=S.new(initial,0)
+		local p=RaycastParams.new()
+		p.RespectCanCollide=true
+		local minY,maxY=initial.Y,initial.Y
+		local peak=0
+		for i=1,frames do
+			S.step(s,{move=dir},p)
+			minY=math.min(minY,s.pos.Y) maxY=math.max(maxY,s.pos.Y)
+			if s.unembed then assert(s.linear.Magnitude==0,"correction generated momentum") end
+			peak=math.max(peak,s.correction.Magnitude)
+		end
+		local ok=expected(s,minY,maxY)
+		tests[name]={ok=ok,finish=s.pos,minY=minY,maxY=maxY,correction=peak}
+	end
+	check("railOverlap",v(-13,4,-30),-Vector3.zAxis,110,function(s,lo,hi) return lo>=3.98 and hi>6 end)
+	check("railApproach",v(-10,4,-30),-Vector3.xAxis,55,function(s,lo,hi) return s.pos.X> -12.78 and lo>3.98 and hi<4.1 end)
+	check("stairs",v(-11.3,4,-32),-Vector3.zAxis,102,function(s,lo,hi) return lo>3.98 and hi>6.5 end)
+	check("ramp",v(-22,4,-31),-Vector3.zAxis,80,function(s,lo,hi) return lo>3.98 and hi>5 end)
+	return tests
+end
+end,
+["ServerStorage/UnitTest/RunUnitTest"]=function(script,require)
+-- RunUnitTest: discovers and runs unit test cases under ServerStorage.UnitTest.Cases.
+-- Each case module returns: function(t) ... end, using t.test(name, fn) and t.expect.
+-- Usage: require(ServerStorage.UnitTest.RunUnitTest)(filter, timeout)
+--   filter   optional string; runs only case modules whose name contains it
+--   timeout  optional seconds per case (default 5)
+local ServerStorage = game:GetService("ServerStorage")
+
+local function fmt(v)
+	if type(v) == "string" then return string.format("%q", v) end
+	return tostring(v)
 end
 
--- Maximum yaw rate (rad/s) allowed during the route.
-function R.turnLimit(name,elapsed)
-	local r=R.Routes[name]
-	local o=r and r.rotate
-	if not o then return nil end
-	if elapsed<r.strikeAt then return o.assist end
-	if elapsed<r.followEnd then return o.strike end
-	return o.after
+local expect = {}
+function expect.equal(actual, expected)
+	if actual ~= expected then
+		error(string.format("expected %s, got %s", fmt(expected), fmt(actual)), 2)
+	end
+end
+function expect.truthy(value)
+	if not value then error(string.format("expected truthy, got %s", fmt(value)), 2) end
+end
+function expect.falsy(value)
+	if value then error(string.format("expected falsy, got %s", fmt(value)), 2) end
+end
+function expect.near(actual, expected, tolerance) -- use for floating point results
+	tolerance = tolerance or 1e-6
+	if type(actual) ~= "number" or math.abs(actual - expected) > tolerance then
+		error(string.format("expected %s within %s of %s", fmt(actual), fmt(tolerance), fmt(expected)), 2)
+	end
+end
+function expect.throws(fn) -- asserts fn raises; returns the error message
+	local ok, err = pcall(fn)
+	if ok then error("expected the function to throw, but it returned normally", 2) end
+	return err
+end
+function expect.deepEqual(actual, expected)
+	local function eq(a, b)
+		if a == b then return true end
+		if type(a) ~= "table" or type(b) ~= "table" then return false end
+		for k, v in pairs(a) do if not eq(v, b[k]) then return false end end
+		for k in pairs(b) do if a[k] == nil then return false end end
+		return true
+	end
+	if not eq(actual, expected) then error("tables are not deeply equal", 2) end
 end
 
--- Hit window: returns true if the hitbox is live now. Also returns the window table.
-function R.hitActive(name,elapsed)
-	local r=R.Routes[name]
-	local h=r and r.hit
-	if not h then return false end
-	return elapsed>=h.start and elapsed<=h.finish,h
-end
-function R.parryActive(name,elapsed)
-	local r=R.Routes[name]
-	local p=r and r.parry
-	return p~=nil and elapsed>=p.from and elapsed<=p.to
-end
-function R.guarding(name,elapsed)
-	local r=R.Routes[name]
-	return r~=nil and r.guard==true and elapsed>=r.strikeAt*.5 and elapsed<r.total
+-- Runs one test in isolation with a yield-based timeout.
+-- A case that never yields (for example a tight infinite loop) cannot be
+-- preempted; the timeout only bounds cases that yield while waiting.
+local function runOne(fn, timeout)
+	local done, ok, err = false, false, nil
+	local cpuStart = os.clock()
+	task.spawn(function()
+		ok, err = pcall(fn)
+		done = true
+	end)
+	local waited = 0
+	while not done and waited < timeout do
+		waited += task.wait()
+	end
+	local elapsed = waited > 0 and waited or (os.clock() - cpuStart)
+	if not done then
+		return "timeout", elapsed, string.format("exceeded %.1fs", timeout)
+	elseif ok then
+		return "pass", elapsed, nil
+	else
+		return "fail", elapsed, tostring(err)
+	end
 end
 
--- VFX events: deterministic list, times in seconds from attack start.
--- kinds: charge, trailOn, slash, impact, ground, trailOff, residue
-function R.events(name)
-	local r=R.Routes[name]
-	if not r or not r.slash then return {} end
-	local e={}
-	if r.charge then table.insert(e,{at=r.t[1]*.15,kind="charge",to=r.strikeAt}) end
-	table.insert(e,{at=r.strikeAt,kind="trailOn",profile=r.slash})
-	table.insert(e,{at=r.impactAt,kind="slash",profile=r.slash})
-	if r.ground then table.insert(e,{at=r.impactAt+.02,kind="ground",profile=r.slash,heavy=r.class=="heavy" or r.class=="finisher"}) end
-	table.insert(e,{at=r.followEnd,kind="trailOff"})
-	table.insert(e,{at=r.followEnd+.02,kind="residue",profile=r.slash})
+return function(filter, timeout)
+	timeout = timeout or 5
+	local totals = { run = 0, passed = 0, failed = 0 }
+	local sessionStart = os.clock()
+
+	for _, module in ipairs(ServerStorage.UnitTest.Cases:GetDescendants()) do
+		if module:IsA("ModuleScript") and (filter == nil or string.find(module.Name, filter, 1, true)) then
+			local okRequire, caseFn = pcall(require, module)
+			if not okRequire or type(caseFn) ~= "function" then
+				totals.run += 1; totals.failed += 1
+				warn(string.format("[FAIL] %s | case did not return a function: %s", module.Name, tostring(caseFn)))
+			else
+				local t = { expect = expect }
+				function t.test(name, fn)
+					totals.run += 1
+					local status, elapsed, message = runOne(fn, timeout)
+					if status == "pass" then
+						totals.passed += 1
+						print(string.format("[PASS] %s > %s (%.3fs)", module.Name, name, elapsed))
+					else
+						totals.failed += 1
+						warn(string.format("[%s] %s > %s (%.3fs) | %s", string.upper(status), module.Name, name, elapsed, message))
+					end
+				end
+				local okRun, runErr = pcall(caseFn, t)
+				if not okRun then
+					totals.run += 1; totals.failed += 1
+					warn(string.format("[FAIL] %s | error while building cases: %s", module.Name, tostring(runErr)))
+				end
+			end
+		end
+	end
+
+	print(string.format("[SUMMARY] %d run, %d passed, %d failed, %.3fs", totals.run, totals.passed, totals.failed, os.clock() - sessionStart))
+	return totals
+end
+
+end,
+["ServerStorage/UnitTest/Cases/Foundation_Test"]=function(script,require)
+return function(t)
+	local r=game.ReplicatedStorage.OneFrame
+	local D,M=require(r.Dynamics),require(r.Motion)
+	local expect=t.expect
+	for _,z in {.45,1} do
+		t.test("spring response independent of step size "..z,function()
+			local u,v=D.step(0,1,6,13,z,.5)
+			for _,hz in {10,30,60,144,240} do
+				local x,y=0,1
+				for _=1,hz/2 do x,y=D.step(x,y,6,13,z,1/hz) end
+				expect.near(x,u,.00001)
+				expect.near(y,v,.00001)
+			end
+		end)
+	end
+	t.test("closest pair of finite blade segments",function()
+		local p,d=D.closest(-Vector3.xAxis,Vector3.xAxis,-Vector3.yAxis,Vector3.yAxis)
+		expect.near(p.Magnitude,0)
+		expect.near(d,0)
+		local _,gap=D.closest(Vector3.zero,Vector3.xAxis,Vector3.yAxis,Vector3.xAxis+Vector3.yAxis)
+		expect.near(gap,1)
+	end)
+	local base=require(r.Config).Weapon.Relaxed
+	t.test("every action fires once and returns to stance at 10 through 240 Hz",function()
+		for _,a in M.Moves do
+			for _,hz in {10,30,60,144,240} do
+				local s=M.new()
+				expect.truthy(M.start(s,a.name,0))
+				local n=0
+				for j=0,math.ceil(a.total*hz)+2 do
+					local p=M.sample(s,j/hz,base,1)
+					if s.strike then n+=1 end
+					for _,x in p do expect.truthy(math.abs(x)<1000) end
+				end
+				expect.equal(n,1)
+				expect.equal(s.move,nil)
+				expect.equal(s.phase,"Ready")
+			end
+		end
+	end)
+	t.test("feint interrupts anticipation continuously, late cancel rejected",function()
+		local s=M.new()
+		for i=1,300 do
+			local stamp=i*2
+			M.start(s,"Heavy",stamp)
+			local before=M.sample(s,stamp+.1,base,1)
+			expect.truthy(M.start(s,"Feint",stamp+.1))
+			local after=M.sample(s,stamp+.1,base,1)
+			for k=1,10 do expect.near(after[k],before[k]) end
+			M.sample(s,stamp+.6,base,1)
+			M.start(s,"Heavy",stamp+.7)
+			M.sample(s,stamp+1.12,base,1)
+			expect.falsy(M.start(s,"Feint",stamp+1.12))
+			expect.truthy(M.start(s,"Interrupt",stamp+1.12))
+			M.sample(s,stamp+1.6,base,1)
+		end
+	end)
+	t.test("no lost contact crossing an active window during a hitch",function()
+		local s=M.new()
+		M.start(s,"Parry",0)
+		M.sample(s,.22,base,1)
+		expect.equal(s.strike.name,"Parry")
+		M.sample(s,.23,base,1)
+		expect.equal(s.strike,nil)
+	end)
+end
+end,
+["ServerStorage/World/Builder"]=function(script,require)
+-- ONE FRAME | World builder (server). Turns World/Layout data into Terrain + Parts.
+-- Unverified in Studio (no Roblox runtime was available when this was written): see docs/KNOWN_LIMITATIONS.md.
+-- Design rules: every placement comes from Layout (no random scatter here); structures are anchored,
+-- non-colliding where decorative; only a limited number of PointLights exist; nothing glows except
+-- small deliberate accents (lantern fire boxes, arena sigil, anomaly shards).
+local Tags=game:GetService("CollectionService")
+local Lighting=game:GetService("Lighting")
+local RS=game:GetService("ReplicatedStorage")
+local SS=game:GetService("ServerStorage")
+local L=require(RS.OneFrame.World.Layout)
+local B={}
+local V,CF,A=Vector3.new,CFrame.new,CFrame.Angles
+local RGB=Color3.fromRGB
+local M=Enum.Material
+local C={
+	stone=RGB(58,56,68), stoneDark=RGB(36,34,46), moss=RGB(44,58,52), wood=RGB(40,26,30), woodLight=RGB(74,50,44),
+	verm=RGB(122,30,42), roof=RGB(30,32,50), gold=RGB(170,138,80), paper=RGB(190,180,170), bamboo=RGB(52,76,60),
+	bambooLeaf=RGB(58,92,70), trunk=RGB(40,28,34), sakura=RGB(168,100,134), sakuraPale=RGB(206,150,170),
+	crimson=RGB(138,22,44), violet=RGB(104,52,176), fire=RGB(214,140,70),
+	pine=RGB(46,78,52), leaf=RGB(64,96,58), maple=RGB(178,60,48),
+}
+
+local CFG
+pcall(function() CFG=require(RS.OneFrame.Config) end)
+local PARTICLE_BUDGET=math.clamp((CFG and CFG.ParticleRate) or 120,40,220)
+local LIGHT_MAX=26
+local emitters=0
+local lit=0
+local vegN=0
+local function addLight(parent,range,brightness,color)
+	if lit>=LIGHT_MAX then return nil end
+	local l=Instance.new("PointLight") l.Range=range l.Brightness=brightness l.Color=color l.Shadows=false l.Parent=parent
+	lit+=1
+	return l
+end
+local function petals(parent,color,rate)
+	if emitters>=PARTICLE_BUDGET then return end
+	emitters+=1
+	local a=Instance.new("Attachment") a.Parent=parent
+	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/sparkles_main.dds"
+	e.Rate=rate e.Lifetime=NumberRange.new(4,7) e.Speed=NumberRange.new(.5,1.5) e.SpreadAngle=Vector2.new(180,180)
+	e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,.35),NumberSequenceKeypoint.new(1,.2)})
+	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.2),NumberSequenceKeypoint.new(.8,.4),NumberSequenceKeypoint.new(1,1)})
+	e.Color=ColorSequence.new(color) e.LightEmission=.15 e.Drag=1.5 e.Acceleration=Vector3.new(0,-1.2,0)
+	e.RotSpeed=NumberRange.new(-60,60) e.Rotation=NumberRange.new(0,360) e.LockedToPart=false e.Parent=a
 	return e
 end
 
-return R
+local root -- Folder in workspace
+local function folder(name,parent)
+	local f=Instance.new("Folder") f.Name=name f.Parent=parent or root return f
+end
+local function part(parent,name,size,cf,color,mat,o)
+	local p=Instance.new("Part")
+	p.Name=name p.Size=size p.CFrame=cf p.Color=color p.Material=mat or M.Slate
+	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=true p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	if o then
+		if o.shape then p.Shape=o.shape end
+		if o.transparency then p.Transparency=o.transparency end
+		if o.noShadow then p.CastShadow=false end
+		if o.collide~=nil then p.CanCollide=o.collide end
+		if o.tag then Tags:AddTag(p,o.tag) end
+	end
+	p.Parent=parent
+	return p
+end
+local function cyl(parent,name,h,d,cf,color,mat,o)
+	o=o or {} o.shape=Enum.PartType.Cylinder
+	-- Roblox cylinders run along X; rotate so the axis is vertical
+	return part(parent,name,V(h,d,d),cf*A(0,0,math.pi/2),color,mat,o)
+end
+local function ground(x,z) return L.height(x,z) end
+local function yield(n,every,counter) counter.n+=1 if counter.n%every==0 then task.wait() end end
+
+-- ===== Lighting / sky =====
+function B.lighting()
+	Lighting.ClockTime=21.4 Lighting.Brightness=1.1 Lighting.GeographicLatitude=35
+	Lighting.Ambient=RGB(38,30,62) Lighting.OutdoorAmbient=RGB(46,38,76)
+	Lighting.ColorShift_Top=RGB(70,50,120) Lighting.EnvironmentDiffuseScale=.5 Lighting.EnvironmentSpecularScale=.4
+	Lighting.GlobalShadows=true Lighting.ShadowSoftness=.25
+	for _,c in Lighting:GetChildren() do if c:IsA("Atmosphere") then c:Destroy() end end
+	local a=Instance.new("Atmosphere")
+	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
+	a.Parent=Lighting
+	-- Grade/Bloom/DOF/SunRays are owned client-side by World/Atmosphere (quality-scaled). Server sets only
+	-- base light + atmosphere + sky here, so we never double-apply post effects.
+	for _,n in {"OF_CC","OF_Bloom","OF_DOF"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+	local sky=Lighting:FindFirstChild("OF_Sky") or Instance.new("Sky") sky.Name="OF_Sky"
+	sky.SkyboxBk="rbxasset://textures/sky/sky51_bk.tex" sky.SkyboxDn="rbxasset://textures/sky/sky51_dn.tex"
+	sky.SkyboxFt="rbxasset://textures/sky/sky51_ft.tex" sky.SkyboxLf="rbxasset://textures/sky/sky51_lf.tex"
+	sky.SkyboxRt="rbxasset://textures/sky/sky51_rt.tex" sky.SkyboxUp="rbxasset://textures/sky/sky51_up.tex"
+	sky.StarCount=3000 sky.SunAngularSize=11 sky.MoonAngularSize=14 sky.Parent=Lighting
+end
+
+-- ===== Terrain =====
+local function moisture(x,z) return math.noise(x/110+3.7,z/110,L.Seed*.001+5) end
+local function columnMaterial(x,z,h,top)
+	if top.road then return M.Cobblestone end
+	if top.river then return M.Mud end
+	if h>115 then return M.Snow end
+	if h>45 or top.slope>.75 then return M.Rock end
+	if top.near and h<L.BaseY+3 then return M.Sand end          -- gravel banks beside water
+	if top.slope>.5 and h>14 then return M.Slate end            -- scree at cliff feet
+	if h>22 then return M.Slate end
+	local zn=top.zone
+	if zn=="Sanctuary" then return M.Slate elseif zn=="Arena" or zn=="Ruins" then return M.Basalt
+	elseif zn=="Village" or zn=="Paddies" then return M.Ground end
+	if moisture(x,z)>.12 then return M.LeafyGrass end           -- lush forest floor
+	return M.Grass                                              -- drier grassland
+end
+function B.terrain(progress)
+	local T=workspace.Terrain
+	T:Clear()
+	T.WaterColor=RGB(38,52,74) T.WaterTransparency=.55 T.WaterReflectance=.6 T.WaterWaveSize=.12 T.WaterWaveSpeed=6
+	local step,half=L.Step,L.Half
+	local bottom=-24
+	local c={n=0}
+	for x=-half+step*.5,half,step do
+		for z=-half+step*.5,half,step do
+			local h=L.height(x,z)
+			local rd=L.riverDist(x,z)
+			local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
+			for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
+			local mat=columnMaterial(x,z,h,top)
+			local height=h-bottom
+			local cap=math.min(4,height)
+			local sub=mat
+			if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
+			if height>cap+.5 then
+				T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub)
+			end
+			T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
+			if rd<0 and h<L.BaseY-1 then -- river water
+				T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
+			end
+			yield(1,260,c)
+		end
+		if progress then progress(x) end
+	end
+end
+
+-- ===== Structures =====
+local function torii(f,o)
+	local s=o.scale or 1
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Torii" m.Parent=f
+	local w,h=7.5*s,11*s
+	for _,sd in {-1,1} do
+		cyl(m,"Pillar",h,1.35*s,CF(o.x+sd*w*.5,y+h*.5,o.z),C.verm,M.WoodPlanks)
+		cyl(m,"Base",.9*s,1.8*s,CF(o.x+sd*w*.5,y+.45*s,o.z),C.stoneDark,M.Slate)
+	end
+	part(m,"Nuki",V(w+1.6*s,.9*s,.9*s),CF(o.x,y+h*.78,o.z),C.verm,M.WoodPlanks)
+	part(m,"Kasagi",V(w+5*s,1.2*s,1.5*s),CF(o.x,y+h+.5*s,o.z),C.wood,M.Wood)
+	for _,sd in {-1,1} do -- upturned tips
+		part(m,"Tip",V(2.2*s,1.1*s,1.4*s),CF(o.x+sd*(w*.5+2.6*s),y+h+.95*s,o.z)*A(0,0,-sd*.22),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Shimaki",V(w+5.4*s,.5*s,1.8*s),CF(o.x,y+h+1.3*s,o.z),C.roof,M.Slate,{decor=true})
+	-- gold fittings: restrained
+	for _,sd in {-1,1} do part(m,"Fitting",V(.5*s,.5*s,1.45*s),CF(o.x+sd*w*.5,y+h*.78,o.z),C.gold,M.Metal,{decor=true}) end
+end
+local function lantern(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Lantern" m.Parent=f
+	part(m,"Base",V(1.6,.6,1.6),CF(o.x,y+.3,o.z),C.stoneDark,M.Slate)
+	part(m,"Post",V(.8,3,.8),CF(o.x,y+2.1,o.z),C.stone,M.Slate)
+	part(m,"Box",V(1.5,1.4,1.5),CF(o.x,y+4.3,o.z),C.stoneDark,M.Slate)
+	local fire=part(m,"Flame",V(.9,.9,.9),CF(o.x,y+4.3,o.z),C.fire,o.lit and M.Neon or M.Slate,{decor=true,noShadow=true})
+	if o.lit then
+		fire.Transparency=.15
+		addLight(fire,16,.9,RGB(230,150,90))
+	else fire.Color=C.stoneDark end
+	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
+	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
+end
+local function gableRoof(m,cf,w,d,baseY,rh,col)
+	-- curved East-Asian profile: steep upper slope easing to a shallow, upturned eave (2 segments/side)
+	local over=2.8
+	local span=d+over*2
+	local half=span*.5
+	local W=w+over*2
+	local split=.55
+	local upY=rh*.72
+	local loY=rh*.28
+	local upZ=half*split
+	local loZ=half*(1-split)
+	for _,sd in {-1,1} do
+		local upPitch=math.atan2(upY,upZ)
+		local upLen=math.sqrt(upY*upY+upZ*upZ)+.4
+		part(m,"RoofUp",V(W,.8,upLen),cf*CF(0,baseY+rh-upY*.5,sd*upZ*.5)*A(sd*upPitch,0,0),col or C.roof,M.Slate)
+		local loPitch=math.atan2(loY,loZ)*.6
+		local loLen=math.sqrt(loY*loY+loZ*loZ)+.5
+		part(m,"RoofLo",V(W,.8,loLen),cf*CF(0,baseY+loY*.5,sd*(upZ+loZ*.5))*A(sd*loPitch,0,0),col or C.roof,M.Slate)
+		part(m,"Eave",V(W,.5,1.9),cf*CF(0,baseY+.1,sd*(half+.6))*A(-sd*.34,0,0),C.roof,M.Slate,{decor=true})
+		part(m,"Bracket",V(W,.4,.5),cf*CF(0,baseY-.35,sd*(half-.2)),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Ridge",V(W+.8,.8,1.3),cf*CF(0,baseY+rh+.3,0),C.stoneDark,M.Slate,{decor=true})
+	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.4,1.6,1.4),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
+end
+local function hipRoof(m,cf,w,rh,col)
+	-- four pitched faces + upturned corners for square pagoda tiers
+	local over=2.2
+	local half=w*.5+over
+	local pitch=math.atan2(rh,half)
+	local len=math.sqrt(rh*rh+half*half)+.4
+	for _,sd in {-1,1} do
+		part(m,"HipZ",V(w+over*2,.7,len),cf*CF(0,rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
+		part(m,"HipX",V(len,.7,w+over*2),cf*CF(sd*half*.5,rh*.5,0)*A(0,0,-sd*pitch),col or C.roof,M.Slate)
+	end
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		part(m,"Horn",V(1.3,.6,1.3),cf*CF(sx*half,rh*.15,sz*half)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
+	end end
+end
+local function shrine(f,o,sanct)
+	local x,z=o.x,o.z
+	local y=ground(x,z)
+	local m=Instance.new("Model") m.Name="ShrineHall" m.Parent=f
+	for i=1,4 do part(m,"Step",V(o.w-2+ (4-i)*1.5,.6,2),CF(x,y+.3*i,z-o.d*.5-6+i*1.6),C.stone,M.Slate) end
+	part(m,"Platform",V(o.w+3,2.4,o.d+3),CF(x,y+1.2,z),C.stoneDark,M.Slate)
+	local top=y+2.4
+	for i=-2,2 do for _,sd in {-1,1} do
+		cyl(m,"Pillar",8,1.1,CF(x+i*(o.w*.5-1)*.5,top+4,z+sd*(o.d*.5-1)),C.verm,M.WoodPlanks)
+	end end
+	part(m,"BackWall",V(o.w-2,8,.8),CF(x,top+4,z+o.d*.5-1),C.wood,M.Wood)
+	part(m,"SideWallL",V(.8,8,o.d-2),CF(x-o.w*.5+1,top+4,z),C.wood,M.Wood)
+	part(m,"SideWallR",V(.8,8,o.d-2),CF(x+o.w*.5-1,top+4,z),C.wood,M.Wood)
+	part(m,"Beam",V(o.w+1,1,o.d+1),CF(x,top+8.5,z),C.wood,M.Wood)
+	gableRoof(m,CF(x,top,z),o.w,o.d,9,3.6)
+	-- offering box and a single warm accent
+	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
+	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
+	addLight(lamp,26,1.1,RGB(220,140,90))
+	-- sanctuary courtyard paving
+	for i=-3,3 do for j=-3,3 do
+		if (i+j)%2==0 then part(f,"Flag",V(9,.12,9),CF(sanct.x+i*10,ground(sanct.x+i*10,sanct.z+j*9)+.06,sanct.z-8+j*9),C.stone,M.Slate,{decor=true,noShadow=true}) end
+	end end
+end
+local function pagoda(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="TemplePagoda" m.Parent=f
+	part(m,"Plinth",V(40,2.5,34),CF(o.x,y+1.25,o.z),C.stoneDark,M.Slate)
+	for i=1,5 do part(m,"Stair",V(14,.8,2.2),CF(o.x,y+.4*i,o.z-17-(5-i)*2.2+4.4),C.stone,M.Slate) end
+	local base=y+2.5
+	local w=18
+	for t=1,4 do
+		local h=7
+		part(m,"Tier"..t,V(w,h,w),CF(o.x,base+h*.5,o.z),t%2==0 and C.wood or C.verm,M.WoodPlanks)
+		hipRoof(m,CF(o.x,base+h,o.z),w+2,2.6)
+		base+=h+1.6 w-=3
+	end
+	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
+	for i=1,3 do cyl(m,"Ring",.35,2.4-i*.5,CF(o.x,base+1.5+i*1.9,o.z),C.gold,M.Metal,{decor=true}) end
+	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
+	addLight(lamp,40,1.2,RGB(200,50,70))
+end
+local function house(f,h)
+	local y=ground(h.x,h.z)
+	local m=Instance.new("Model") m.Name="House" m.Parent=f
+	local cf=CF(h.x,y,h.z)*A(0,h.yaw,0)
+	local function p(name,size,off,color,mat,o) return part(m,name,size,cf*CF(off),color,mat,o) end
+	p("Foundation",V(h.w+1.4,1.4,h.d+1.4),V(0,.7,0),C.stoneDark,M.Slate)
+	p("Veranda",V(h.w+2.4,.5,2.4),V(0,1.5,-h.d*.5-1.2),C.woodLight,M.WoodPlanks)
+	for _,sx in {-1,1} do p("VerandaPost",V(.4,3,.4),V(sx*(h.w*.5+1),3,-h.d*.5-2.2),C.wood,M.Wood,{decor=true}) end
+	p("Walls",V(h.w,6,h.d),V(0,4.4,0),C.paper,M.Fabric)
+	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.4,.7),V(sx*h.w*.5,4.4,sz*h.d*.5),C.wood,M.Wood) end end
+	p("BandLo",V(h.w+.2,.5,h.d+.2),V(0,2.2,0),C.wood,M.Wood,{decor=true})
+	p("BandHi",V(h.w+.2,.5,h.d+.2),V(0,6.8,0),C.wood,M.Wood,{decor=true})
+	for _,sx in {-1,1} do
+		p("Shoji",V(.25,3,h.d*.55),V(sx*(h.w*.5+.12),4.6,0),C.paper,M.SmoothPlastic,{decor=true,noShadow=true})
+		for k=-1,1 do p("Mullion",V(.3,3,.12),V(sx*(h.w*.5+.14),4.6,k*h.d*.18),C.wood,M.Wood,{decor=true}) end
+		p("MullionH",V(.3,.12,h.d*.55),V(sx*(h.w*.5+.14),4.6,0),C.wood,M.Wood,{decor=true})
+	end
+	p("Step1",V(3.4,.5,1.4),V(0,.25,-h.d*.5-2.6),C.stone,M.Slate)
+	p("Step2",V(3,.5,1.2),V(0,.75,-h.d*.5-1.9),C.stone,M.Slate)
+	p("DoorFrame",V(3.2,4.8,.4),V(0,3.8,-h.d*.5-.05),C.wood,M.Wood,{decor=true})
+	p("Door",V(2.4,4.2,.25),V(0,3.5,-h.d*.5-.2),C.woodLight,M.Wood,{decor=true})
+	p("Noren",V(2.8,1.2,.1),V(0,5.6,-h.d*.5-.3),C.verm,M.Fabric,{decor=true,noShadow=true})
+	gableRoof(m,cf,h.w,h.d,7.8,3)
+end
+local function pillar(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="RuinPillar" m.Parent=f
+	cyl(m,"Shaft",o.h,2.4,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,o.lean*.6),C.stone,M.Slate)
+	part(m,"Base",V(3.4,.9,3.4),CF(o.x,y+.45,o.z),C.stoneDark,M.Slate)
+	if o.broken then
+		part(m,"Fallen",V(o.h*.45,2.2,2.2),CF(o.x+3,y+1.1,o.z+2)*A(0,.9,.15),C.stone,M.Slate,{decor=true})
+	else
+		part(m,"Capital",V(3.6,.9,3.6),CF(o.x,y+o.h+.2,o.z)*A(o.lean,0,o.lean*.6),C.stoneDark,M.Slate)
+	end
+end
+local function bamboo(f,o,counter)
+	local y=ground(o.x,o.z)
+	local s=cyl(f,"Bamboo",o.h,.55,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,-o.lean*.7),C.bamboo,M.Wood,{decor=true,noShadow=true,tag="OF_Sway"})
+	s.CanCollide=false
+	counter.n+=1
+	if counter.n%3==0 then
+		local lf=part(f,"Leaves",V(5,2.2,5),CF(o.x,y+o.h-1,o.z)*A(o.lean,0,-o.lean*.7),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+		lf.Size=V(5,2.2,5)
+	end
+end
+local function sakura(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Sakura" m.Parent=f
+	cyl(m,"Trunk",9*s,1.5*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.08),C.trunk,M.Wood)
+	for i,off in {V(0,0,0),V(3,-1,1.5),V(-3,-.5,-1.5),V(.5,1.5,-3),V(-1,.8,3)} do
+		part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(10+off.Y)*s,o.z+off.Z*s),i%2==0 and C.sakura or C.sakuraPale,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+	end
+	return m
+end
+local function bridge(f)
+	local b=L.Bridge
+	local m=Instance.new("Model") m.Name="ArchBridge" m.Parent=f
+	local n=10
+	local seg=b.length/n
+	for i=1,n do
+		local t0=(i-.5)/n
+		local y=2.8+3.4*(1-(2*t0-1)^2)
+		local t1=(i)/n local t2=(i-1)/n
+		local y1=2.8+3.4*(1-(2*t1-1)^2) local y2=2.8+3.4*(1-(2*t2-1)^2)
+		local z=b.z-b.length*.5+(i-.5)*seg
+		local ang=math.atan2(y1-y2,seg)
+		local cf=CF(b.x,y,z)*A(-ang,0,0)
+		part(m,"Deck",V(b.width,.7,seg+.3),cf,C.woodLight,M.WoodPlanks)
+		for _,sd in {-1,1} do
+			part(m,"Rail",V(.35,.35,seg+.3),cf*CF(sd*(b.width*.5-.2),1.9,0),C.verm,M.WoodPlanks,{decor=true})
+			if i%2==1 then part(m,"Post",V(.6,2.4,.6),cf*CF(sd*(b.width*.5-.2),1.2,0),C.verm,M.WoodPlanks,{decor=true}) end
+		end
+		if i==3 or i==8 then for _,sd in {-1,1} do part(m,"Pier",V(1.8,9,1.8),CF(b.x+sd*(b.width*.5-.6),y-4.5,z),C.stoneDark,M.Slate) end end
+	end
+end
+local function waterfall(f)
+	local x,z=-236,176
+	local top=math.min(L.height(x,z),70)
+	local m=Instance.new("Model") m.Name="Waterfall" m.Parent=f
+	local sheet=part(m,"Sheet",V(10,top+2,1.4),CF(x+1.5,(top+2)*.5-2,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.55})
+	local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(top+2)*.5,0)
+	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=14 e.Lifetime=NumberRange.new(2,3.5)
+	e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(60,60) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,4),NumberSequenceKeypoint.new(1,12)})
+	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.7),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
+	local pool=cyl(m,"PlungePool",.6,16,CF(x+1.5,ground(x+1.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
+	pool.CanQuery=false pool.CanTouch=false
+end
+local function anomaly(f,o)
+	local m=Instance.new("Model") m.Name="Anomaly_"..o.kind m.Parent=f
+	local y0=ground(o.x,o.z)+o.y
+	for i=1,o.n do
+		local a=i/o.n*math.pi*2
+		local s=part(m,"Shard",V(.9,3.8+(i%3),.9),CF(o.x+math.cos(a)*o.r,y0+(i%3)*1.2,o.z+math.sin(a)*o.r)*A(.3*i,a,.2),(i%2==0) and C.violet or C.crimson,M.Glass,{decor=true,noShadow=true,transparency=.2,tag="OF_Float"})
+		s:SetAttribute("cx",o.x) s:SetAttribute("cy",y0) s:SetAttribute("cz",o.z) s:SetAttribute("r",o.r) s:SetAttribute("a",a) s:SetAttribute("k",(i%3)+1)
+	end
+end
+local function arena(f)
+	local zn=L.Zones[4]
+	local m=Instance.new("Model") m.Name="RuinedArena" m.Parent=f
+	local y=ground(zn.x,zn.z)
+	cyl(m,"Floor",1.6,60,CF(zn.x,y+.8,zn.z),C.stoneDark,M.Basalt)
+	for i,r in {26,18,10} do
+		cyl(m,"Ring",.12,r*2,CF(zn.x,y+1.66+i*.01,zn.z),i==2 and C.crimson or C.stone,i==2 and M.Neon or M.Slate,{decor=true,noShadow=true})
+	end
+	cyl(m,"Sigil",.14,5,CF(zn.x,y+1.7,zn.z),C.crimson,M.Neon,{decor=true,noShadow=true}).Transparency=.35
+	for i=1,4 do part(m,"Step",V(10,.5,2),CF(zn.x,y+.3,zn.z-30-i*1.2+1.2)*A(0,0,0),C.stone,M.Slate) end
+end
+local function prop(f,o)
+	local y=ground(o.x,o.z)
+	local p
+	if o.kind=="Urn" then
+		p=cyl(f,"Urn",2.6,1.9,CF(o.x,y+1.3,o.z),C.stoneDark,M.Slate,{tag="OF_Destructible"})
+		p:SetAttribute("Hp",1)
+	else
+		p=part(f,"Crate",V(2.6,2.6,2.6),CF(o.x,y+1.3,o.z)*A(0,o.yaw,0),C.woodLight,M.WoodPlanks,{tag="OF_Destructible"})
+		p:SetAttribute("Hp",2)
+	end
+end
+local function dummy(f,d)
+	local rig=SS:FindFirstChild("OF_LabRig")
+	if not rig then return end
+	local model=rig:Clone()
+	model.Name=d.name
+	model.HumanoidRootPart.Anchored=true
+	model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
+	for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
+	local y=ground(d.x,d.z)+1.6
+	model:PivotTo(CF(V(d.x,y+3,d.z),V(d.faceX,y+3,d.faceZ)))
+	model.Parent=f
+	model:AddTag("OF_Dummy") model:AddTag("OF_Target")
+end
+
+local function ricePaddy(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="RicePaddy" m.Parent=f
+	local cf=CF(o.x,y,o.z)*A(0,o.yaw,0)
+	part(m,"Berm",V(o.w+1.2,.8,o.d+1.2),cf*CF(0,.4,0),C.moss,M.Ground)
+	local w=part(m,"Water",V(o.w,.3,o.d),cf*CF(0,.78,0),RGB(70,96,110),M.SmoothPlastic,{decor=true,transparency=.35,noShadow=true})
+	w.CanQuery=false w.CanTouch=false
+	local rows=math.floor(o.d/2.2)
+	for i=1,rows do
+		part(m,"Shoots",V(o.w-1,.9,.5),cf*CF(0,1.2,-o.d*.5+i*2.2-1.1),C.bambooLeaf,M.Grass,{decor=true,noShadow=true})
+	end
+end
+local function pond(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Pond" m.Parent=f
+	cyl(m,"Bed",1.2,o.r*2,CF(o.x,y-.4,o.z),C.stoneDark,M.Mud)
+	local water=cyl(m,"Water",.4,o.r*2-1,CF(o.x,y+.1,o.z),RGB(64,90,108),M.SmoothPlastic,{decor=true,transparency=.3,noShadow=true})
+	water.CanQuery=false water.CanTouch=false
+	for i=1,12 do local a=i/12*6.283 part(m,"Rim",V(2,1,1.6),CF(o.x+math.cos(a)*o.r,y+.3,o.z+math.sin(a)*o.r)*A(0,a,0),C.stone,M.Rock,{decor=true}) end
+	if emitters<PARTICLE_BUDGET then
+		emitters+=1
+		local a=Instance.new("Attachment") a.Parent=water
+		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=5 e.Lifetime=NumberRange.new(3,5)
+		e.Speed=NumberRange.new(.2,.6) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,7)})
+		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.8),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(150,160,190)) e.LightEmission=.05 e.Parent=a
+	end
+end
+local function stoneStairs(f,o)
+	local m=Instance.new("Model") m.Name="StoneStairs" m.Parent=f
+	for i=1,o.steps do
+		local t=(i-.5)/o.steps
+		local y=o.y0+(o.y1-o.y0)*t
+		part(m,"Step",V(10,.7,2.2),CF(o.x,y+.35,o.z+(i-o.steps*.5)*2.0*o.dir),C.stone,M.Slate)
+	end
+end
+local function mapleTree(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Maple" m.Parent=f
+	cyl(m,"Trunk",8*s,1.3*s,CF(o.x,y+4*s,o.z)*A(.04,0,.06),C.trunk,M.Wood)
+	for i,off in {V(0,0,0),V(2.6,-.6,1.2),V(-2.6,-.3,-1.2),V(.4,1.2,-2.4)} do
+		part(m,"Canopy",V(6.5*s,3.8*s,6.5*s),CF(o.x+off.X*s,y+(9+off.Y)*s,o.z+off.Z*s),i%2==0 and C.maple or C.crimson,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+	end
+	return m
+end
+local function forestTree(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Forest_"..o.kind m.Parent=f
+	if o.kind=="pine" then
+		cyl(m,"Trunk",12*s,1.1*s,CF(o.x,y+6*s,o.z),C.trunk,M.Wood)
+		for i=1,3 do
+			local r=(4.5-i*1.1)*s
+			part(m,"Tier",V(r*2,3*s,r*2),CF(o.x,y+(7+i*2.6)*s,o.z),C.pine,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+		end
+	else
+		local col=if o.kind=="maple" then C.maple else C.leaf
+		cyl(m,"Trunk",9*s,1.3*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.07),C.trunk,M.Wood)
+		for i,off in {V(0,0,0),V(2.8,-.5,1.4),V(-2.8,-.4,-1.4),V(.5,1.3,-2.6)} do
+			part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(9.5+off.Y)*s,o.z+off.Z*s),col,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+		end
+	end
+	return m
+end
+local function well(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Well" m.Parent=f
+	cyl(m,"Ring",2,4,CF(o.x,y+1,o.z),C.stone,M.Slate)
+	cyl(m,"Water",.2,3,CF(o.x,y+1.6,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
+	for _,sd in {-1,1} do part(m,"Post",V(.5,4,.5),CF(o.x+sd*1.8,y+3,o.z),C.wood,M.Wood) end
+	part(m,"Beam",V(4.4,.5,.6),CF(o.x,y+5,o.z),C.wood,M.Wood)
+	gableRoof(m,CF(o.x,y+5,o.z),4.4,3,0,1.4)
+end
+local function groundcover(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	if o.kind=="fern" then
+		for i=1,3 do local a=i/3*6.283 part(f,"Fern",V(1.6*s,.5*s,.5*s),CF(o.x+math.cos(a)*.6*s,y+.3*s,o.z+math.sin(a)*.6*s)*A(0,a,.3),C.bambooLeaf,M.Grass,{decor=true,noShadow=true}) end
+	elseif o.kind=="tuft" then
+		part(f,"Tuft",V(1.4*s,.9*s,1.4*s),CF(o.x,y+.4*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball})
+	elseif o.kind=="scree" then
+		for i=1,3 do part(f,"Scree",V(.9*s,.6*s,.8*s),CF(o.x+(i-2)*.7*s,y+.3*s,o.z+(i%2)*.5*s)*A(.2,i,.1),C.stone,M.Rock,{decor=true}) end
+	else
+		part(f,"Bush",V(2.2*s,1.4*s,2.2*s),CF(o.x,y+.7*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+	end
+end
+local function fallenLog(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="FallenLog" m.Parent=f
+	local p=Instance.new("Part") p.Name="Log" p.Shape=Enum.PartType.Cylinder p.Size=V(o.len,1.1,1.1)
+	p.Anchored=true p.Color=C.trunk p.Material=M.Wood p.CanCollide=true p.CanQuery=false p.CanTouch=false
+	p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	p.CFrame=CF(o.x,y+.55,o.z)*A(0,o.yaw,0)
+	p.Parent=m
+	part(m,"Moss",V(o.len*.5,.3,1.2),CF(o.x,y+1.05,o.z)*A(0,o.yaw,0),C.moss,M.Grass,{decor=true,noShadow=true})
+end
+local function stoneCluster(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="StoneArrangement" m.Parent=f
+	cyl(m,"Gravel",.2,7,CF(o.x,y+.1,o.z),C.stone,M.Sand,{decor=true,noShadow=true})
+	for i=1,o.n do
+		local a=i/o.n*6.283
+		local r=1.5+(i%2)*1.2
+		part(m,"Stone",V(1.4,1.8+(i%3)*.5,1.2),CF(o.x+math.cos(a)*r,y+.9,o.z+math.sin(a)*r)*A(.1,a,.15),C.stoneDark,M.Slate,{decor=true})
+	end
+end
+function B.sanctuaryZone(f,W)
+	local s=W.sanctuary
+	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
+	p.CanQuery=false p.CanTouch=false
+	Tags:AddTag(p,"OF_Sanctuary")
+	local sp=Instance.new("SpawnLocation")
+	sp.Name="ShrineSpawn" sp.Anchored=true sp.Neutral=true sp.Duration=0 sp.Size=V(8,.4,8)
+	sp.CFrame=CF(W.spawn.x,ground(W.spawn.x,W.spawn.z)+.2,W.spawn.z) sp.Material=M.Slate sp.Color=C.stoneDark sp.Transparency=0
+	sp.Parent=f
+end
+
+-- Public: build everything. Idempotent via attribute. Returns stats table.
+function B.build(log)
+	log=log or function() end
+	if workspace:GetAttribute("OF_WorldBuilt") then return {skipped=true} end
+	workspace:SetAttribute("OF_WorldBuilt",true)
+	local t0=os.clock()
+	root=workspace:FindFirstChild("OF_World") or Instance.new("Folder") root.Name="OF_World" root.Parent=workspace
+	B.lighting()
+	local W=L.generate()
+	local errs=L.validate(W)
+	if #errs>0 then log("layout validation: "..table.concat(errs,"; ")) end
+	B.terrain()
+	log("terrain done "..("%.1fs"):format(os.clock()-t0))
+	local c={n=0}
+	local fStruct=folder("Structures") local fVeg=folder("Vegetation") local fLight=folder("Lanterns")
+	for _,o in W.torii do torii(fStruct,o) yield(1,4,c) end
+	shrine(fStruct,W.shrine,W.sanctuary) pagoda(fStruct,W.pagoda) arena(fStruct) bridge(fStruct) waterfall(fStruct)
+	for _,h in W.houses do house(fStruct,h) end
+	for _,p in W.pillars do pillar(fStruct,p) end
+	task.wait()
+	for _,o in W.lanterns do lantern(fLight,o) end
+	local n={n=0}
+	for _,o in W.bamboo do bamboo(fVeg,o,n) yield(1,60,c) end
+	for _,o in W.sakura do local sm=sakura(fVeg,o) if vegN%2==0 and sm then petals(sm:FindFirstChild("Canopy"),C.sakuraPale,3) end vegN+=1 yield(1,10,c) end
+	for _,r in W.rocks do
+		local y=ground(r.x,r.z)
+		part(fVeg,"Rock",V(r.s*1.6,r.s,r.s*1.3),CF(r.x,y+r.s*.35,r.z)*A(.1,r.yaw,.12),C.stone,M.Rock)
+	end
+	for _,o in W.paddies or {} do ricePaddy(fStruct,o) end
+	if W.pond then pond(fVeg,W.pond) end
+	for _,o in W.stairs or {} do stoneStairs(fStruct,o) end
+	if W.well then well(fStruct,W.well) end
+	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
+	for _,o in W.forest or {} do forestTree(fVeg,o) yield(1,40,c) end
+	for _,o in W.groundcover or {} do groundcover(fVeg,o) yield(1,60,c) end
+	for _,o in W.logs or {} do fallenLog(fVeg,o) end
+	for _,o in W.stoneClusters or {} do stoneCluster(fStruct,o) end
+	for _,o in W.props do prop(fStruct,o) end
+	for _,o in W.anomalies do anomaly(fStruct,o) end
+	B.sanctuaryZone(fStruct,W)
+	local fDummy=folder("Targets")
+	for _,d in W.dummies do dummy(fDummy,d) end
+	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,layoutErrors=#errs}
+	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
+	return stats
+end
+-- Cleanup + regeneration support: tear down the generated world so B.build can run again.
+function B.reset()
+	local f=workspace:FindFirstChild("OF_World")
+	if f then f:Destroy() end
+	workspace.Terrain:Clear()
+	workspace:SetAttribute("OF_WorldBuilt",nil)
+	root=nil lit=0 emitters=0 vegN=0
+end
+return B
 
 end,
 }

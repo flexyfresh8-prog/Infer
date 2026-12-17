@@ -50,3 +50,23 @@ Final headless state: 33/33 pass; all `src/**/*.luau` compile.
   runner; generate() validate errors = 0; rim height(256,256)=118.7 (snow-capped mountain wall).
 - STILL UNVERIFIED: 3D appearance (no Roblox Studio runtime here). Roof/eave orientation, terrain material
   transitions, particle density and lighting balance need a Studio visual pass. Not claiming visual inspection.
+
+
+## Iteration v4 — ADVANCED MAP RECONSTRUCTION
+- Deep audit found an interconnected defect I had introduced in v3: server-side OF_CC/OF_Bloom/OF_DOF
+  duplicated the client World/Atmosphere post stack (double grading/bloom/DOF). Removed server post-FX;
+  Atmosphere owns grade/bloom/DOF/sunrays client-side (quality-scaled). Server keeps base light + Atmosphere + Sky.
+- Terrain engine: added rocky plateaus (discrete flat tops) + irregular cliff bands (partial height quantization)
+  in the NE pass; biome-aware materials (moisture noise -> LeafyGrass forest floor vs Grass grassland), gravel
+  banks (Sand) beside water, scree (Slate) at cliff feet; set Terrain water color/transparency/reflectance/waves.
+- Regions: L.region() -> Forest/Bamboo/SakuraValley/ShrineMountain/Village/RiverFalls/Grassland/RockyPass drives
+  forest kind + density and ground-cover type. Distinct, connected regions instead of uniform scatter.
+- Architecture: curved 2-segment gable roofs (steep upper -> shallow upturned eave); houses gain engawa veranda,
+  shoji window grids, timber bands, stepped entrance + door frame + noren; shrine uses the curved roof; pagoda
+  tiers now use curved hip roofs with upturned corners.
+- Detail: 180 Poisson-spaced ground cover (fern/tuft/bush/scree by biome), 14 fallen logs, 3 zen stone arrangements.
+- Engineering: L.Params budgets; B.reset() for cleanup/regeneration; overlap prevention via shared Poisson grid.
+- Validation: world_tests 5/5 (incl. heights bounded), full suite 44/44; Builder syntax OK; validate errors 0;
+  counts forest 150 / groundcover 180 / logs 14 / stones 3 / maples 24 / paddies 4; rim 123.
+- STILL UNVERIFIED: 3D appearance (no Studio runtime). Curved-roof continuity, cliff banding, material transitions,
+  water look need a Studio visual pass. Not claiming visual inspection.

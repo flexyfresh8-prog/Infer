@@ -31,3 +31,12 @@
 - Terrain uses ~2 FillBlock calls per column (128x128 grid) for layering; one-time cost at load. If load time
   is high on low-end devices, raise L.Step to 6 or drop the subsurface band.
 - Petal/mist emitters and PointLights are budget-capped; raise Config.ParticleRate / LIGHT_MAX cautiously.
+
+
+## Map v4 limitations
+- No Studio runtime: curved-roof segment continuity, cliff banding, biome material transitions, and water
+  appearance are authored but visually unverified. Inspect in Studio from spawn/village/temple/river/forest/pass.
+- Terrain cost ~2 FillBlock/column on a 128x128 grid plus slope sampling; one-time at load. Raise L.Step to 6
+  or drop the subsurface band if low-end load time is high.
+- Post-processing is client-side (World/Atmosphere); a dedicated server shows base lighting only until a client
+  loads. This is intentional to avoid double grading/bloom/DOF.
