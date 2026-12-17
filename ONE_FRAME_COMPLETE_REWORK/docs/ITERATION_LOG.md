@@ -70,3 +70,20 @@ Final headless state: 33/33 pass; all `src/**/*.luau` compile.
   counts forest 150 / groundcover 180 / logs 14 / stones 3 / maples 24 / paddies 4; rim 123.
 - STILL UNVERIFIED: 3D appearance (no Studio runtime). Curved-roof continuity, cliff banding, material transitions,
   water look need a Studio visual pass. Not claiming visual inspection.
+
+
+## Iteration v5 — REALISTIC PROP GENERATION & POPULATION ENGINE
+- New module ServerStorage/World/Props.luau: 45 multi-part prop builders (village/shrine/forest/road/river/
+  storytelling) with material variation, wood-tone jitter, moss/weathering, 3 variants + scale variation.
+  Examples: cart (frame + 2 spoked wheels + axle + handles + cargo), stone lantern (base/pedestal/post/housing/
+  roof/cap + light), crate (individual planks + corner reinforcement + lid).
+- Layout.planProps(W): intelligent, region-aware placement plan (pure data, headless-validated). Specialized
+  placers per region; spatial-grid spacing; house/door/walkway/road-centre/river exclusions; slope limits;
+  biome density; deterministic seed. ~240 props, 44 kinds placed.
+- Props.populate(plan,ctx): raycasts straight down onto Terrain only (props never stack on props/structures),
+  falls back to L.height, pcall-guarded per prop, batched yields. No per-frame scripts (OF_Sway reused).
+- Wired into B.build after terrain + structures; stats report prop count. B.reset clears the Props folder.
+- New tests/headless/prop_tests.luau (8): determinism, validate, count/variety, builder coverage, lab/river/road
+  exclusion, min spacing, region coverage, scale/variant variation.
+- Validation: full suite 52/52 (combat 22, vfx 6, world 5, expansion 11, prop 8); Props + Builder syntax OK.
+- STILL UNVERIFIED: 3D appearance/proportions in Studio (no runtime). Geometry is authored, not visually inspected.

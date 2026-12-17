@@ -166,3 +166,12 @@ Plunge uses the new "Plunge" slash profile + a heavy ground event. No Director c
   B.reset() tears down OF_World + Terrain + attribute for regeneration.
 - Terrain: plateaus + cliff bands in natural(); columnMaterial uses moisture()/banks/scree; water props set in B.terrain.
 - Next (Studio): verify curved-roof continuity + cliff banding + material transitions + water; tune region density.
+
+
+## PROPS v1 — for Luna
+- New: ServerStorage/World/Props.luau (Lib[kind] builders + Props.populate(plan,ctx) + Props.clear()).
+- Layout.planProps(W) -> W.propPlan (data). L.PropParams density knobs. Plan is headless-validated (prop_tests).
+- Builder.build calls Props.populate after structures with ctx{part,cyl,C,M,V,CF,A,RGB,ground,folder,rng}.
+- To add a prop: write Lib.<kind> (multi-part), add placements in Layout.planProps, add kind to prop_tests LIB.
+- Next (Studio): verify proportions/seating/density; consider normal-aligning small ground props; add interior
+  furniture set if buildings get interiors.

@@ -40,3 +40,10 @@ and VFX appearance remain subject to Studio review.
 - Fixed v3 double post-FX conflict (server OF_CC/OF_Bloom/OF_DOF removed; client Atmosphere owns post).
 - New content verified present: groundcover 180, logs 14, stoneClusters 3, regions function, curved roofs, hip roofs.
 - NOT done: Studio render/screenshot inspection (no runtime). Visual quality unverified.
+
+
+## Props v1 QA (real headless execution)
+- prop_tests 8/8; full suite 52/52. Props.luau + Builder.luau syntax OK (Luau load).
+- Plan: ~240 props, 44 kinds, validate 0; every placed kind has a builder; no lab/river/road-centre intrusions;
+  min spacing >= 1.8; regions Village/Forest/ShrineMountain/Road/RiverFalls/Story all covered.
+- NOT done: Studio render/screenshot inspection. Prop proportions/placement look need a Studio pass.

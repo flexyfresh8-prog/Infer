@@ -40,3 +40,11 @@
   or drop the subsurface band if low-end load time is high.
 - Post-processing is client-side (World/Atmosphere); a dedicated server shows base lighting only until a client
   loads. This is intentional to avoid double grading/bloom/DOF.
+
+
+## Props v1 limitations
+- No Studio runtime: prop proportions, ground seating on slopes, and density balance are authored but visually
+  unverified. Inspect village/shrine/forest/road/river in Studio and tune PropParams density.
+- Props raycast onto Terrain only; on very steep banks a prop may sit slightly proud of the surface. Upright
+  props stay vertical (intentional); only small ground props could be normal-aligned later.
+- ~240 props (~2-2.5k parts) added; streaming-friendly anchored models. Raise/lower L.PropParams for perf.
