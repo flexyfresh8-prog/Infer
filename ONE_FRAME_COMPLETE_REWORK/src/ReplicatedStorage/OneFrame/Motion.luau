@@ -95,6 +95,12 @@ add("Hit",       {.028,.065,.104,.245}, back,  {1.75,-.32,.34,90,-5,22,-23,19,14
 add("Break",     {.062,.108,.33,.465},  back,  {1.75,.48,.74, 126,10,51,-38,27,12,.24}, {1.48,-.82,-.54, 39,-26,19,21,-37,-17,.52}, {priority=6,reaction=true})
 add("Interrupt", {.04,.045,.065,.145},  guard, back,  guard, {priority=5,noTrail=true})
 
+-- ===== AERIAL FINISHER & GET-UP (rework v2) =====
+-- Plunge: air-to-ground slam. Coil high -> drive the blade down -> land crouch -> rise.
+add("Plunge", {.14,.12,.20,.30}, {1.20,1.90,.10, 60,110,-10, -40,16,12,0}, {.30,-.90,-2.20, 8,-70,20, 20,-30,-8,.30}, {1.60,-.70,-.60, 60,-30,30, -30,-14,10,.34}, {air=true,heavy=true,contactAt=.55})
+-- Recover: authored get-up from a knockdown. Low crouch -> push up -> settle to chudan.
+add("Recover", {.10,.16,.14,.22}, {1.60,-.80,-.40, 70,-30,20, -26,-18,12,.40}, {.60,-.20,-1.40, 20,10,10, -8,-6,4,.20}, chudan, {noTrail=true,contactAt=.5})
+
 function M.new()
 	return {sequence=0,drawn=false,stow=1,last="Ready",phase="Ready"}
 end
@@ -184,7 +190,7 @@ function M.through(first,contact,last,u,at)
 end
 
 -- Exact original 16 AttackOrder IDs preserved for network/route compatibility.
-M.AttackOrder={"Cross","Reverse","Overhead","Rising","Diagonal","Thrust","Heavy","Lunge","Turn","Aerial","Block","Parry","Draw","Sheathe","Riposte","Swing"}
+M.AttackOrder={"Cross","Reverse","Overhead","Rising","Diagonal","Thrust","Heavy","Lunge","Turn","Aerial","Block","Parry","Draw","Sheathe","Riposte","Swing","DrawQuick","DrawCombat","DrawSlow","SheatheSlow","SheathePostCombat","Chiburi","Plunge","Recover"}
 M.AttackIds={}
 for id,name in M.AttackOrder do M.AttackIds[name]=id end
 

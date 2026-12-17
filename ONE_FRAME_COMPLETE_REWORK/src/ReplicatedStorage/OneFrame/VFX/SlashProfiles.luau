@@ -68,11 +68,19 @@ S.Profiles={
 		echo=layer(.58,1.18,.36,.72,VOID,BLACK,.56,.16),
 		sparks=22,wisps=5,smokeRate=20,
 		impact={flash=.40,ring=1.35,shards=9,dark=6,color=PALE},kick=.38,sound="SlashLight"},
+	Plunge={
+		core=layer(.50,1.06,.16,1.55,PALE,VB,.0,.98),
+		aura=layer(.04,1.32,.28,2.7,VB,CRIM,.20,.55),
+		smoke=layer(-.18,1.52,.50,3.2,BLACK,BLACK,.32,0,"smoke"),
+		echo=layer(.24,1.16,.78,2.2,VIOLET,BLACK,.38,.30),
+		sparks=52,wisps=16,smokeRate=66,
+		impact={flash=.9,ring=3.8,shards=18,dark=18,color=VB,ground=true},kick=1.0,sound="SlashHeavy"},
+
 }
 -- Ground impact is an event, not a blade ribbon. radius in studs.
 S.Ground={
 	Light={radius=3.4,cracks=6,dust=14,debris=6,dark=8},
 	Heavy={radius=6.0,cracks=10,dust=24,debris=12,dark=14},
 }
-S.Order={"FastHorizontal","ComboMulti","Diagonal","HeavyVertical","Charged","Finisher","Aerial","Thrust"}
+S.Order={"FastHorizontal","ComboMulti","Diagonal","HeavyVertical","Charged","Finisher","Aerial","Thrust","Plunge"}
 return S
