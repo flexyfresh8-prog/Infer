@@ -146,3 +146,14 @@ Plunge uses the new "Plunge" slash profile + a heavy ground event. No Director c
 3. Add idle-duration selection for DrawSlow/SheatheSlow (needs an idle timer field in Simulation).
 4. Live 2-player replication check of intents 25/26 and the new direct ids.
 5. Optional: dedicated aerial-juggle reaction tuning so Plunge on airborne victims reads as a slam.
+
+
+## MAP v3 (generation overhaul) — for Luna
+- Files: `World/Layout.luau` (heightfield + authored content + additive validate) and
+  `ServerStorage/World/Builder.luau` (layered terrain, gableRoof, new structure builders, post-FX, particles).
+- Contract preserved: `B.build(log)` entry + `OF_WorldBuilt` idempotency; `L.generate()/validate()`;
+  tags OF_Sanctuary/OF_Destructible/OF_Target/OF_Sway/OF_Float; lab untouched; Config read defensively.
+- New W fields consumed by Builder: paddies, pond, stairs, maples, forest, well (all optional via `or {}`).
+- New zone "Paddies" flattens rice plots; pond pad flattens the pond disc. Both keep validate green.
+- Next (Studio): visual pass on roofs/eaves, terrain transitions, lighting balance, particle density;
+  consider a night sky; tune forest density and mountain silhouettes from gameplay cameras.

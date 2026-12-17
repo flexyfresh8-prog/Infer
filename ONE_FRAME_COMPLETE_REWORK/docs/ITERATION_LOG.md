@@ -31,3 +31,22 @@ Final headless state: 33/33 pass; all `src/**/*.luau` compile.
   expansion 11).
 - Still wrong / unverified: all visual playback (no Studio runtime here). New keyframes are drafts.
 - Next: Studio visual tuning pass (see LUNA_HANDOFF v2 roadmap).
+
+
+## Iteration v3 — MAP GENERATION OVERHAUL (Layout.luau + Builder.luau)
+- Inspected the full generation contract: Layout (pure data/math, headless-validated) -> Builder
+  (Terrain FillBlock + Parts). Preserved lab, zones, roads, river, bridge, sanctuary, tags, B.build entry.
+- Terrain: replaced the weak radial-only heightfield with a domain-warped multi-octave field + a dominant
+  north-east range + a south-west dry valley; layered subsurface/surface voxels so cliffs show soil/rock.
+- Composition: added rice paddies (flat Paddies zone), a still pond (levelled pad), stone staircase to the
+  temple, a village well, a torii processional avenue, maple groves, and a 150-tree Poisson-disc mixed
+  forest (pine/maple/oak) with elevation-based density. No uniform scatter.
+- Architecture: reusable gableRoof() with overhang, upturned eave tips, brackets, ridge + gold caps;
+  houses now use it (roof slope sign verified). New builders: ricePaddy, pond, stoneStairs, mapleTree,
+  forestTree, well. Waterfall gains a plunge pool.
+- Lighting/FX: added ColorCorrection, restrained Bloom, subtle DepthOfField, Sky; kept the violet night
+  Atmosphere. Budgeted sakura/maple petal + pond mist emitters (Config.ParticleRate cap); PointLights capped at 26.
+- Validation: world_tests 5/5; full suite 44/44 from the pushed tree; Builder syntax-checked via the Luau
+  runner; generate() validate errors = 0; rim height(256,256)=118.7 (snow-capped mountain wall).
+- STILL UNVERIFIED: 3D appearance (no Roblox Studio runtime here). Roof/eave orientation, terrain material
+  transitions, particle density and lighting balance need a Studio visual pass. Not claiming visual inspection.

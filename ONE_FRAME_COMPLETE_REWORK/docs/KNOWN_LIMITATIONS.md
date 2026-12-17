@@ -20,3 +20,14 @@
 - BufferLead reduced .16 -> .10 to create a real early-input dead-zone (fixes a v1 failing test).
 - DrawSlow/SheatheSlow currently require direct ids; idle-time auto-selection not yet wired.
 - The `qa-cache` git branch stores only the headless test binary (build artifact), not game content.
+
+
+## Map v3 limitations
+- No Studio runtime: terrain layering, roof/eave geometry, lighting/post-FX balance, and particle density
+  are authored but visually unverified. Verify in Studio from multiple camera angles (spawn, village, temple,
+  river/bridge, forest) and tune.
+- Sky uses the built-in sky51 textures at night; if the day skybox reads wrong at ClockTime 21.4, swap to a
+  night sky or lower ClockTime toward dusk.
+- Terrain uses ~2 FillBlock calls per column (128x128 grid) for layering; one-time cost at load. If load time
+  is high on low-end devices, raise L.Step to 6 or drop the subsurface band.
+- Petal/mist emitters and PointLights are budget-capped; raise Config.ParticleRate / LIGHT_MAX cautiously.

@@ -24,3 +24,11 @@ Runner: Luau 0.750 CLI built from source (`luau-run`, cached on `qa-cache` branc
 Total: 44/44. No regressions; all v1 behavior preserved except the intentional BufferLead fix.
 Visual/Studio verification: NOT performed (no Roblox runtime available). All new animation keyframes
 and VFX appearance remain subject to Studio review.
+
+
+## Map v3 QA (real headless execution)
+- world_tests 5/5, combat_tests 22/22, vfx_tests 6/6, expansion_tests 11/11 = 44/44 (run from the pushed tree).
+- Builder.luau syntax-checked (Luau compile/load OK; runtime stops at game services headlessly, as expected).
+- Layout.generate(): validate errors = 0. Content counts: forest 150, maples 24, paddies 4, bamboo 240,
+  sakura 39, torii 7, houses 7, lanterns 30, stairs 1, pond + well present. Rim height 118.7.
+- NOT done: Roblox Studio render/screenshot inspection (no runtime). Visual quality is unverified.
