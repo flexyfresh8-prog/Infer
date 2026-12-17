@@ -159,8 +159,17 @@ def("Aerial",{class="light",damage=12,poise=16,air=true,
 	rotate={assist=7,strike=.8,after=3},
 	reaction="Launch",
 	slash="Aerial",
-	follow={{go="Aerial",input="Light",from=.32,air=true}},
+	follow={{go="Aerial",input="Light",from=.32,air=true},{go="Plunge",input="Strong",from=.30,air=true}},
 	dashCancel=.40})
+-- Aerial finisher: air-to-ground slam (rework v2)
+def("Plunge",{class="finisher",damage=24,poise=55,stamina=18,air=true,
+	hit={from=.10,to=.90,radius=.8},
+	move={from=.05,to=.30,distance=1.6,shape="ramp",accel=300,brake=120},
+	rotate={assist=5,strike=.3,after=2.5},
+	reaction="Knockdown",
+	slash="Plunge",ground=true,
+	follow={},
+	dashCancel=.55})
 -- Dash attack
 def("Lunge",{class="dash",damage=15,poise=20,stamina=10,
 	hit={from=.05,to=.95,radius=.55,reach=1.06},
@@ -191,10 +200,10 @@ def("Riposte",{class="counter",damage=22,poise=45,
 	rotate={assist=9,strike=.6,after=3},
 	reaction="Knockback",
 	slash="Finisher",
-	follow={},
+	follow={{go="Reverse",input="Light",from=.30},{go="Turn",input="Strong",from=.34}},
 	dashCancel=.35})
 -- Studio-only legacy studies stay reachable from idle with direct keys; no hitbox.
-for _,n in {"Draw","Sheathe","Blocked","Miss","Hit","Break","Interrupt","Feint","Clash"} do
+for _,n in {"Draw","Sheathe","Blocked","Miss","Hit","Break","Interrupt","Feint","Clash","DrawQuick","DrawCombat","DrawSlow","SheatheSlow","SheathePostCombat","Chiburi","Recover"} do
 	def(n,{class="util",follow={},dashCancel=Motion.Moves[n].total})
 end
 
@@ -241,6 +250,7 @@ function R.resolve(id,ctx)
 			if fwd<-.55 then return "Rising",input end
 			return "Cross",input
 		else
+			if not ctx.grounded then return "Plunge",input end
 			if ctx.counter and ctx.recentParry then return "Riposte",input end
 			if ctx.dashAge and ctx.dashAge<=R.DashWindow then return "Heavy",input end
 			return "Overhead",input

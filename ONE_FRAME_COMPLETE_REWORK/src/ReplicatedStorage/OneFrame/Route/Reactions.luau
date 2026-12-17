@@ -31,10 +31,12 @@ def("RearHit",   {stun=.32,dur=.42,dist=1.0,moveDur=.16,yaw=0,anim="Hit",power=1
 def("Stagger",   {stun=.60,dur=.78,dist=1.1,moveDur=.24,anim="Break",power=1.0,hitstop=.05})
 def("Knockback", {stun=.62,dur=.80,dist=5.2,moveDur=.34,anim="Hit",power=1.45,hitstop=.06})
 def("Launch",    {stun=.95,dur=1.15,dist=1.9,moveDur=.40,lift=5.6,yaw=-pi*.5,anim="Break",power=1.3,hitstop=.05})
-def("Knockdown", {stun=1.30,dur=1.70,dist=4.4,moveDur=.32,anim="Break",power=1.6,hitstop=.075,invuln=.55})
+def("Knockdown", {stun=1.30,dur=1.70,dist=4.4,moveDur=.32,anim="Break",power=1.6,hitstop=.075,invuln=.55,chain="Recovery"})
 def("GuardBreak",{stun=.85,dur=1.05,dist=1.3,moveDur=.22,anim="Break",power=1.4,hitstop=.07})
 def("GuardHit",  {stun=.10,dur=.18,dist=.45,moveDur=.10,anim="Hit",power=.5,hitstop=.04,lockAttack=.10})
 def("Parried",   {stun=.45,dur=.60,dist=.9,moveDur=.18,anim="Break",power=1.1,hitstop=.09})
+-- Authored get-up chained after Knockdown (rework v2). Controlled rise, brief invulnerability.
+def("Recovery",  {stun=.30,dur=.55,dist=0,moveDur=.10,anim="Recover",power=.6,hitstop=0,invuln=.25,lockAttack=.30})
 
 Rx.Ids={}
 for i,n in Rx.Order do Rx.Ids[n]=i end
