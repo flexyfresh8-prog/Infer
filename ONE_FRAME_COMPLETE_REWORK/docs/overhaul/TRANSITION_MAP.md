@@ -13,3 +13,13 @@
 | `Parry` | `Riposte` | Light/Strong in `0.80s` counter window | Priority 4 decisive counter |
 | Any active | `Hit` / `Break` / `Interrupt` | Server-authoritative strike | Priority 5/6 hard-cancels active trails via `Slash:cancel()` |
 | `CombatReady` | `Sheathe` / `SheatheSlow` / `SheathePostCombat` | Unequip | `sheathAlign=true`; left hand guides *sayaguchi*, blade aligns before `stow -> 1` |
+
+
+## Rework v2 transition additions
+- Aerial --Strong(air, >=.30)--> Plunge
+- (airborne idle) --Strong--> Plunge
+- Riposte --Light(>=.30)--> Reverse ; Riposte --Strong(>=.34)--> Turn
+- Knockdown --(on finish, automatic)--> Recovery (get-up) --> idle
+- sheathed --Light/attack+sprint--> DrawQuick ; +active counter--> DrawCombat ; else Draw
+- drawn --Sheathe after recent combat--> SheathePostCombat ; else Sheathe
+- drawn --H--> Chiburi

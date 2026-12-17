@@ -19,3 +19,15 @@ Environment: Linux sandbox, stock Luau CLI (luau, luau-analyze, luau-compile), p
 | 12 | Sound bank, destructible props, StopDecel 119->82, suppress duplicate landing dust, SimulationChecks Light/Strong cases | headless: all pass | none new | visuals/audio need Studio |
 
 Final headless state: 33/33 pass; all `src/**/*.luau` compile.
+
+
+## Iteration v2 (second autonomous pass)
+- Change: completed sword lifecycle (6 variants got body weight + gameplay reachability), added
+  aerial finisher Plunge, parry-counter follow-ups, authored Recovery get-up, context draw/sheath.
+- Why: audit found 6 lifecycle moves were arm-only and unreachable; aerial/parry chains dead-ended;
+  no get-up reaction; a shipped test failed.
+- Validation: built a from-source Luau runner; ran headless suites. Fixed pre-existing buffer
+  dead-zone bug (BufferLead .16->.10). Result: 44 passed / 0 failed (combat 22, vfx 6, world 5,
+  expansion 11).
+- Still wrong / unverified: all visual playback (no Studio runtime here). New keyframes are drafts.
+- Next: Studio visual tuning pass (see LUNA_HANDOFF v2 roadmap).

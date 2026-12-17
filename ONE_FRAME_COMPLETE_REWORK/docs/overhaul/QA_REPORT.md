@@ -13,3 +13,14 @@
 ## Not Verified in This Environment
 - Live Roblox Studio Physics / Motor6D rendering (`luau` CLI and Roblox Studio runtime are not installed in the sandbox VM).
 - Actual imported mesh GLB (`tripo_model_...glb` / `cape.glb`) bone alignment — offsets remain calibrated to the proxy sword (`Config.Weapon.Sheath` / `Grip`).
+
+
+## Rework v2 QA (real headless execution)
+Runner: Luau 0.750 CLI built from source (`luau-run`, cached on `qa-cache` branch).
+- combat_tests: 22/22 PASS (was 21/22 in v1 — fixed the pre-existing "too-early input" failure).
+- vfx_tests: 6/6 PASS.
+- world_tests: 5/5 PASS.
+- expansion_tests (new): 11/11 PASS.
+Total: 44/44. No regressions; all v1 behavior preserved except the intentional BufferLead fix.
+Visual/Studio verification: NOT performed (no Roblox runtime available). All new animation keyframes
+and VFX appearance remain subject to Studio review.

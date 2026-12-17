@@ -11,3 +11,12 @@
 9. Sound uses Roblox built-in `rbxasset://sounds/*` files named from memory as placeholders (`VFX/Sound.luau` Bank). Some may not exist in your client; a missing file is silent. Replace with your own asset ids. No custom audio was authored.
 10. In-Studio check scripts: `SimulationChecks` (including 2 new Light/Strong cases) was executed headlessly and passes; the other `*Checks` modules (Motion, Stride, Terrain, Contact, Peer) were not run.
 11. `Tuning.StopDecel` was lowered 119 -> 82 to soften abrupt stops. This is a blind tuning change; the gait/IK solver and stride values are otherwise unchanged and no walking was observed.
+
+
+## Rework v2 limitations
+- No Roblox Studio runtime / screenshots were available; all new animation keyframes (8 body-key
+  sets), the Plunge arc, the Recovery get-up, and lifecycle blends are authored drafts that need a
+  Studio visual pass. Headless logic tests (44) pass, but visual quality is unverified.
+- BufferLead reduced .16 -> .10 to create a real early-input dead-zone (fixes a v1 failing test).
+- DrawSlow/SheatheSlow currently require direct ids; idle-time auto-selection not yet wired.
+- The `qa-cache` git branch stores only the headless test binary (build artifact), not game content.

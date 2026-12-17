@@ -77,3 +77,72 @@ See `docs/INSTALL.md`, `docs/INTEGRATION.md`. Needs original place's `OF_LabRig`
 6. (P2) Smooth terrain (use FillBall/FillWedge or imported meshes) and distant silhouette meshes; custom Sky.
 7. (P3) Physics debris / destructible architecture beyond the prop tier.
 8. (P3) Extend the remaining in-Studio check modules for Light/Strong intents.
+
+
+---
+
+## REWORK V2 — second autonomous pass (predefined-route polish + sword lifecycle completion)
+
+This pass did NOT rebuild the architecture. The v1 route/reaction/VFX/world systems were kept.
+It closed concrete gaps found by auditing the v1 source, and fixed a pre-existing failing test.
+
+### Files changed (all under `src/`)
+- `ReplicatedStorage/OneFrame/Motion.luau` — added 2 moves (`Plunge`, `Recover`); appended 8 ids to
+  `AttackOrder` (17..24): DrawQuick, DrawCombat, DrawSlow, SheatheSlow, SheathePostCombat, Chiburi,
+  Plunge, Recover. **Append-only**: ids 1..16 unchanged. `IntentBase` derives from `#AttackOrder`,
+  so Light/Strong intents moved 17/18 -> **25/26**. Everything (Pilot, Protocol, Prediction, tests)
+  derives ids; nothing hardcodes them.
+- `ReplicatedStorage/OneFrame/Combat.luau` — added body-key triplets (pelvis/hips/spine/step/offhand)
+  for the 6 lifecycle variants that previously had hand/blade keys only, plus Plunge and Recover.
+  This gives them torso/hip/footwork weight instead of arm-only motion.
+- `ReplicatedStorage/OneFrame/Route/Routes.luau` —
+  - new `Plunge` route (class finisher, air+ground, reaction Knockdown, slash "Plunge");
+  - `Aerial.follow` += `{go=Plunge,input=Strong,from=.30,air=true}`;
+  - `Riposte.follow` = `{Reverse(Light,.30), Turn(Strong,.34)}` (parry counter no longer dead-ends);
+  - Strong opener while airborne -> Plunge;
+  - util route defs for the 6 lifecycle variants + Recover;
+  - **BufferLead .16 -> .10** (fixes pre-existing failing test: .16 left only ~4ms dead-zone before
+    Cross's follow window, so "too-early" inputs were always buffered).
+- `ReplicatedStorage/OneFrame/Route/Reactions.luau` — appended `Recovery` reaction (authored get-up,
+  anim "Recover", brief invuln .25, lockAttack .30); `Knockdown.chain="Recovery"`.
+- `ReplicatedStorage/OneFrame/Simulation.luau` —
+  - context draw/sheath selection in `steer`: sprint->DrawQuick, active counter->DrawCombat,
+    else Draw; sheathe after recent combat->SheathePostCombat; Chiburi/variant gating by drawn state;
+  - deterministic get-up chain in `step`: a finished Knockdown auto-starts Recovery (runs identically
+    in server sim and client prediction).
+- `ReplicatedStorage/OneFrame/Prediction.luau` — predict loop now calls `syncReaction` when
+  `reactStart` changes, so the get-up (and any reaction) plays immediately under prediction.
+- `ReplicatedStorage/OneFrame/Pilot.luau` — `Chiburi = Keys.H`.
+- `ReplicatedStorage/OneFrame/VFX/SlashProfiles.luau` — appended `Plunge` profile + Order entry.
+
+### How effects trigger (unchanged mechanism)
+`Routes.events(name)` emits the timed event list; `VFX/Director` fires them off the same pose clock.
+Plunge uses the new "Plunge" slash profile + a heavy ground event. No Director changes were needed.
+
+### Tested (headless Luau, real execution — 44 passed / 0 failed)
+- combat_tests 22, vfx_tests 6, world_tests 5, **expansion_tests 11 (new)**.
+- New coverage: append-only id integrity; new route phase coherence; Plunge profile/events;
+  standing-vs-sprint draw selection; draw/sheath/Chiburi gating; Aerial->Plunge and airborne Strong
+  opener; Riposte->Reverse; Knockdown->Recovery chain + invuln + attack-lock/release.
+- Runner: a from-source Luau 0.750 CLI (`luau-run`) built in the sandbox; binary cached on the
+  `qa-cache` branch. `tests/headless/run_all.sh` picks up `*_tests.luau` automatically.
+
+### NOT verified — requires Roblox Studio (honest)
+- All VISUAL results: the 8 new body-key sets, Plunge blade arc/impact, get-up blend, lifecycle
+  draw/sheath blends, foot planting, wind/slash appearance, world composition. No Studio runtime or
+  screenshots were available in this environment. Treat new keyframes as authored drafts to review.
+- Multiplayer replication of the new ids in a live server (logic is shared/deterministic, but a live
+  session was not run).
+
+### Known limitations / notes
+- New animation keyframes are procedural approximations, not motion-captured assets; tune in Studio.
+- `DrawSlow`/`SheatheSlow` are reachable via direct ids (lab); auto-selection currently uses
+  Draw/DrawQuick/DrawCombat and Sheathe/SheathePostCombat. Wire idle-time selection if desired.
+- `qa-cache` branch holds only the test binary (build artifact); delete when no longer needed.
+
+### Prioritized continuation roadmap for Luna
+1. Studio visual pass on the 8 new body-key sets + Plunge + Recover (weight, clipping, foot slide).
+2. Tune Plunge descent feel (currently horizontal profile + gravity); consider a vertical drive curve.
+3. Add idle-duration selection for DrawSlow/SheatheSlow (needs an idle timer field in Simulation).
+4. Live 2-player replication check of intents 25/26 and the new direct ids.
+5. Optional: dedicated aerial-juggle reaction tuning so Plunge on airborne victims reads as a slam.

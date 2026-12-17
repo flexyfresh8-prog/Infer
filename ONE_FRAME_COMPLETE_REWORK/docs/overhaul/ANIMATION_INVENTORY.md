@@ -41,3 +41,12 @@ Total authored procedural moves in `Motion.luau`: **29** (16 original `AttackOrd
 - `Focused` — Coiled, lower-weight combat alert.
 - `PostCombat` — Slightly lowered, breathing-settled exit guard.
 - `LowEnergy` — Heavy, fatigued shoulder drop and deeper stance compression.
+
+
+## Rework v2 additions (Motion library now 37 moves)
+New moves: Plunge (aerial finisher), Recover (get-up).
+Lifecycle variants now have full body keys in Combat.luau and are gameplay-reachable:
+DrawQuick, DrawCombat, DrawSlow, SheatheSlow, SheathePostCombat, Chiburi.
+AttackOrder ids 17..24 appended (append-only). Light/Strong intents now 25/26.
+New route: Plunge. New reaction: Recovery (chained from Knockdown).
+New slash profile: Plunge.
