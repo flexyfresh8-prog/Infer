@@ -1,0 +1,13 @@
+# Known limitations (honest)
+
+1. No Roblox runtime was available: nothing here has been launched in Studio; no screenshots/animation captures exist. All visuals (trail look, particle sizes, colours, wind shape, terrain look, lighting) are written from API knowledge and are unverified.
+2. The original request assumed a sanctuary mechanic, a damage system, and a world existed. The export had none; they were created (CombatServer, `OF_Sanctuary`, world builder). Existing gameplay (kinematic server sim, prediction, lab) is preserved.
+3. `ONE FRAME R6.rbxl` is not edited. Place-level things (Intent/Frame remotes, OF_LabRig) rely on the original file.
+4. Animation weight pass is minimal: a body-sink spring term for anticipation and reaction impact in `Locomotion.luau`, authored route movement/rotation profiles in the sim, and reaction dips. The gait/IK solver (strides, foot placement, turning) was NOT retuned: it could not be evaluated without playback.
+5. Terrain is 4-stud voxel columns: slopes are stepped (mountains look blocky up close; fog is the mitigation). Terrain write cost (~16k FillBlock calls, yielded) is unmeasured. Waterfall is a translucent sheet + mist emitter, not simulated water. Roofs are slab approximations; roof tilt signs are reasoned, not seen.
+6. Slash trails use Roblox Trail objects pinned to blade points: FaceCamera on core/aura layers is a guess; swap if trails look flat from the side.
+7. Hit detection is a 3-sub-sample blade sweep vs capsule on the server at 60Hz. Very fast weapons or lag spikes may tunnel; not stress-tested against real latency.
+8. Destruction is limited to server-tracked props (urns/crates tagged `OF_Destructible`, hidden for 28s then restored) with a client shatter effect. There is no physics debris and the terrain/buildings are not destructible.
+9. Sound uses Roblox built-in `rbxasset://sounds/*` files named from memory as placeholders (`VFX/Sound.luau` Bank). Some may not exist in your client; a missing file is silent. Replace with your own asset ids. No custom audio was authored.
+10. In-Studio check scripts: `SimulationChecks` (including 2 new Light/Strong cases) was executed headlessly and passes; the other `*Checks` modules (Motion, Stride, Terrain, Contact, Peer) were not run.
+11. `Tuning.StopDecel` was lowered 119 -> 82 to soften abrupt stops. This is a blind tuning change; the gait/IK solver and stride values are otherwise unchanged and no walking was observed.

@@ -1,0 +1,356 @@
+-- ONE FRAME | World builder (server). Turns World/Layout data into Terrain + Parts.
+-- Unverified in Studio (no Roblox runtime was available when this was written): see docs/KNOWN_LIMITATIONS.md.
+-- Design rules: every placement comes from Layout (no random scatter here); structures are anchored,
+-- non-colliding where decorative; only a limited number of PointLights exist; nothing glows except
+-- small deliberate accents (lantern fire boxes, arena sigil, anomaly shards).
+local Tags=game:GetService("CollectionService")
+local Lighting=game:GetService("Lighting")
+local RS=game:GetService("ReplicatedStorage")
+local SS=game:GetService("ServerStorage")
+local L=require(RS.OneFrame.World.Layout)
+local B={}
+local V,CF,A=Vector3.new,CFrame.new,CFrame.Angles
+local RGB=Color3.fromRGB
+local M=Enum.Material
+local C={
+	stone=RGB(58,56,68), stoneDark=RGB(36,34,46), moss=RGB(44,58,52), wood=RGB(40,26,30), woodLight=RGB(74,50,44),
+	verm=RGB(122,30,42), roof=RGB(30,32,50), gold=RGB(170,138,80), paper=RGB(190,180,170), bamboo=RGB(52,76,60),
+	bambooLeaf=RGB(58,92,70), trunk=RGB(40,28,34), sakura=RGB(168,100,134), sakuraPale=RGB(206,150,170),
+	crimson=RGB(138,22,44), violet=RGB(104,52,176), fire=RGB(214,140,70),
+}
+
+local root -- Folder in workspace
+local function folder(name,parent)
+	local f=Instance.new("Folder") f.Name=name f.Parent=parent or root return f
+end
+local function part(parent,name,size,cf,color,mat,o)
+	local p=Instance.new("Part")
+	p.Name=name p.Size=size p.CFrame=cf p.Color=color p.Material=mat or M.Slate
+	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=true p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	if o then
+		if o.shape then p.Shape=o.shape end
+		if o.transparency then p.Transparency=o.transparency end
+		if o.noShadow then p.CastShadow=false end
+		if o.collide~=nil then p.CanCollide=o.collide end
+		if o.tag then Tags:AddTag(p,o.tag) end
+	end
+	p.Parent=parent
+	return p
+end
+local function cyl(parent,name,h,d,cf,color,mat,o)
+	o=o or {} o.shape=Enum.PartType.Cylinder
+	-- Roblox cylinders run along X; rotate so the axis is vertical
+	return part(parent,name,V(h,d,d),cf*A(0,0,math.pi/2),color,mat,o)
+end
+local function ground(x,z) return L.height(x,z) end
+local function yield(n,every,counter) counter.n+=1 if counter.n%every==0 then task.wait() end end
+
+-- ===== Lighting / sky =====
+function B.lighting()
+	Lighting.ClockTime=21.4 Lighting.Brightness=1.1 Lighting.GeographicLatitude=35
+	Lighting.Ambient=RGB(38,30,62) Lighting.OutdoorAmbient=RGB(46,38,76)
+	Lighting.ColorShift_Top=RGB(70,50,120) Lighting.EnvironmentDiffuseScale=.5 Lighting.EnvironmentSpecularScale=.4
+	Lighting.GlobalShadows=true Lighting.ShadowSoftness=.25
+	for _,c in Lighting:GetChildren() do if c:IsA("Atmosphere") then c:Destroy() end end
+	local a=Instance.new("Atmosphere")
+	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
+	a.Parent=Lighting
+end
+
+-- ===== Terrain =====
+local function columnMaterial(x,z,h,top)
+	if top.road then return M.Cobblestone end
+	if top.river then return M.Mud end
+	if h>115 then return M.Snow end
+	if h>45 or top.slope>.75 then return M.Rock end
+	if h>22 then return M.Slate end
+	local zn=top.zone
+	if zn=="Sanctuary" then return M.Slate elseif zn=="Arena" or zn=="Ruins" then return M.Basalt
+	elseif zn=="Village" then return M.Ground end
+	if top.near then return M.Mud end
+	return M.Grass
+end
+function B.terrain(progress)
+	local T=workspace.Terrain
+	T:Clear()
+	local step,half=L.Step,L.Half
+	local bottom=-24
+	local c={n=0}
+	for x=-half+step*.5,half,step do
+		for z=-half+step*.5,half,step do
+			local h=L.height(x,z)
+			local rd=L.riverDist(x,z)
+			local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
+			for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
+			local mat=columnMaterial(x,z,h,top)
+			local height=h-bottom
+			T:FillBlock(CF(x,bottom+height*.5,z),V(step,height,step),mat)
+			if rd<0 and h<L.BaseY-1 then -- river water
+				T:FillBlock(CF(x,(-.2+h)*.5+.0,z),V(step,math.max(1,-.2-h),step),M.Water)
+			end
+			yield(1,260,c)
+		end
+		if progress then progress(x) end
+	end
+end
+
+-- ===== Structures =====
+local function torii(f,o)
+	local s=o.scale or 1
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Torii" m.Parent=f
+	local w,h=7.5*s,11*s
+	for _,sd in {-1,1} do
+		cyl(m,"Pillar",h,1.35*s,CF(o.x+sd*w*.5,y+h*.5,o.z),C.verm,M.WoodPlanks)
+		cyl(m,"Base",.9*s,1.8*s,CF(o.x+sd*w*.5,y+.45*s,o.z),C.stoneDark,M.Slate)
+	end
+	part(m,"Nuki",V(w+1.6*s,.9*s,.9*s),CF(o.x,y+h*.78,o.z),C.verm,M.WoodPlanks)
+	part(m,"Kasagi",V(w+5*s,1.2*s,1.5*s),CF(o.x,y+h+.5*s,o.z),C.wood,M.Wood)
+	for _,sd in {-1,1} do -- upturned tips
+		part(m,"Tip",V(2.2*s,1.1*s,1.4*s),CF(o.x+sd*(w*.5+2.6*s),y+h+.95*s,o.z)*A(0,0,-sd*.22),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Shimaki",V(w+5.4*s,.5*s,1.8*s),CF(o.x,y+h+1.3*s,o.z),C.roof,M.Slate,{decor=true})
+	-- gold fittings: restrained
+	for _,sd in {-1,1} do part(m,"Fitting",V(.5*s,.5*s,1.45*s),CF(o.x+sd*w*.5,y+h*.78,o.z),C.gold,M.Metal,{decor=true}) end
+end
+local lit=0
+local function lantern(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Lantern" m.Parent=f
+	part(m,"Base",V(1.6,.6,1.6),CF(o.x,y+.3,o.z),C.stoneDark,M.Slate)
+	part(m,"Post",V(.8,3,.8),CF(o.x,y+2.1,o.z),C.stone,M.Slate)
+	part(m,"Box",V(1.5,1.4,1.5),CF(o.x,y+4.3,o.z),C.stoneDark,M.Slate)
+	local fire=part(m,"Flame",V(.9,.9,.9),CF(o.x,y+4.3,o.z),C.fire,o.lit and M.Neon or M.Slate,{decor=true,noShadow=true})
+	if o.lit then
+		fire.Transparency=.15
+		local l=Instance.new("PointLight") l.Range=16 l.Brightness=.9 l.Color=RGB(230,150,90) l.Shadows=false l.Parent=fire
+		lit+=1
+	else fire.Color=C.stoneDark end
+	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
+	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
+end
+local function shrine(f,o,sanct)
+	local x,z=o.x,o.z
+	local y=ground(x,z)
+	local m=Instance.new("Model") m.Name="ShrineHall" m.Parent=f
+	for i=1,4 do part(m,"Step",V(o.w-2+ (4-i)*1.5,.6,2),CF(x,y+.3*i,z-o.d*.5-6+i*1.6),C.stone,M.Slate) end
+	part(m,"Platform",V(o.w+3,2.4,o.d+3),CF(x,y+1.2,z),C.stoneDark,M.Slate)
+	local top=y+2.4
+	for i=-2,2 do for _,sd in {-1,1} do
+		cyl(m,"Pillar",8,1.1,CF(x+i*(o.w*.5-1)*.5,top+4,z+sd*(o.d*.5-1)),C.verm,M.WoodPlanks)
+	end end
+	part(m,"BackWall",V(o.w-2,8,.8),CF(x,top+4,z+o.d*.5-1),C.wood,M.Wood)
+	part(m,"SideWallL",V(.8,8,o.d-2),CF(x-o.w*.5+1,top+4,z),C.wood,M.Wood)
+	part(m,"SideWallR",V(.8,8,o.d-2),CF(x+o.w*.5-1,top+4,z),C.wood,M.Wood)
+	part(m,"Beam",V(o.w+1,1,o.d+1),CF(x,top+8.5,z),C.wood,M.Wood)
+	-- gable roof: two pitched slabs
+	local pitch=.5
+	local half=(o.d+8)*.5/math.cos(pitch)
+	for _,sd in {-1,1} do
+		part(m,"Roof",V(o.w+8,1,half),CF(x,top+11.2,z+sd*(o.d+8)*.25)*A(sd*pitch,0,0),C.roof,M.Slate)
+	end
+	part(m,"Ridge",V(o.w+9,.9,1.2),CF(x,top+13.4,z),C.stoneDark,M.Slate,{decor=true})
+	for _,sd in {-1,1} do part(m,"Ornament",V(1.6,1.8,1.6),CF(x+sd*(o.w*.5+4),top+13.6,z),C.gold,M.Metal,{decor=true}) end
+	-- offering box and a single warm accent
+	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
+	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
+	local l=Instance.new("PointLight") l.Range=26 l.Brightness=1.1 l.Color=RGB(220,140,90) l.Shadows=false l.Parent=lamp
+	-- sanctuary courtyard paving
+	for i=-3,3 do for j=-3,3 do
+		if (i+j)%2==0 then part(f,"Flag",V(9,.12,9),CF(sanct.x+i*10,ground(sanct.x+i*10,sanct.z+j*9)+.06,sanct.z-8+j*9),C.stone,M.Slate,{decor=true,noShadow=true}) end
+	end end
+end
+local function pagoda(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="TemplePagoda" m.Parent=f
+	part(m,"Plinth",V(40,2.5,34),CF(o.x,y+1.25,o.z),C.stoneDark,M.Slate)
+	for i=1,5 do part(m,"Stair",V(14,.8,2.2),CF(o.x,y+.4*i,o.z-17-(5-i)*2.2+4.4),C.stone,M.Slate) end
+	local base=y+2.5
+	local w=18
+	for t=1,4 do
+		local h=7
+		part(m,"Tier"..t,V(w,h,w),CF(o.x,base+h*.5,o.z),t%2==0 and C.wood or C.verm,M.WoodPlanks)
+		part(m,"Roof"..t,V(w+7,.9,w+7),CF(o.x,base+h+.45,o.z),C.roof,M.Slate)
+		part(m,"RoofUp"..t,V(w+3,.8,w+3),CF(o.x,base+h+1.2,o.z),C.stoneDark,M.Slate,{decor=true})
+		for _,sx in {-1,1} do for _,sz in {-1,1} do
+			part(m,"Horn",V(1.4,.7,1.4),CF(o.x+sx*(w+7)*.5,base+h+1,o.z+sz*(w+7)*.5)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
+		end end
+		base+=h+1.6 w-=3
+	end
+	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
+	for i=1,3 do cyl(m,"Ring",.35,2.4-i*.5,CF(o.x,base+1.5+i*1.9,o.z),C.gold,M.Metal,{decor=true}) end
+	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
+	local l=Instance.new("PointLight") l.Range=40 l.Brightness=1.2 l.Color=RGB(200,50,70) l.Shadows=false l.Parent=lamp
+end
+local function house(f,h)
+	local y=ground(h.x,h.z)
+	local m=Instance.new("Model") m.Name="House" m.Parent=f
+	local cf=CF(h.x,y,h.z)*A(0,h.yaw,0)
+	local function p(name,size,off,color,mat,o) return part(m,name,size,cf*CF(off),color,mat,o) end
+	p("Foundation",V(h.w+1,1.2,h.d+1),V(0,.6,0),C.stoneDark,M.Slate)
+	p("Walls",V(h.w,6,h.d),V(0,4.2,0),C.paper,M.Fabric)
+	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.2,.7),V(sx*h.w*.5,4.3,sz*h.d*.5),C.wood,M.Wood) end end
+	p("Door",V(2.6,4.4,.3),V(0,3.4,-h.d*.5-.1),C.wood,M.Wood,{decor=true})
+	local pitch=.62
+	local half=(h.d+4)*.5/math.cos(pitch)
+	for _,sd in {-1,1} do
+		-- slab tilts down toward its outer edge (rotation about local X; sign verified only by reasoning)
+		part(m,"Roof",V(h.w+4,.9,half),cf*CF(0,8.6,sd*(h.d+4)*.25)*A(sd*pitch,0,0),C.roof,M.Slate)
+	end
+	p("Ridge",V(h.w+4.4,.7,.9),V(0,10.2,0),C.stoneDark,M.Slate,{decor=true})
+end
+local function pillar(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="RuinPillar" m.Parent=f
+	cyl(m,"Shaft",o.h,2.4,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,o.lean*.6),C.stone,M.Slate)
+	part(m,"Base",V(3.4,.9,3.4),CF(o.x,y+.45,o.z),C.stoneDark,M.Slate)
+	if o.broken then
+		part(m,"Fallen",V(o.h*.45,2.2,2.2),CF(o.x+3,y+1.1,o.z+2)*A(0,.9,.15),C.stone,M.Slate,{decor=true})
+	else
+		part(m,"Capital",V(3.6,.9,3.6),CF(o.x,y+o.h+.2,o.z)*A(o.lean,0,o.lean*.6),C.stoneDark,M.Slate)
+	end
+end
+local function bamboo(f,o,counter)
+	local y=ground(o.x,o.z)
+	local s=cyl(f,"Bamboo",o.h,.55,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,-o.lean*.7),C.bamboo,M.Wood,{decor=true,noShadow=true,tag="OF_Sway"})
+	s.CanCollide=false
+	counter.n+=1
+	if counter.n%3==0 then
+		local lf=part(f,"Leaves",V(5,2.2,5),CF(o.x,y+o.h-1,o.z)*A(o.lean,0,-o.lean*.7),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+		lf.Size=V(5,2.2,5)
+	end
+end
+local function sakura(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Sakura" m.Parent=f
+	cyl(m,"Trunk",9*s,1.5*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.08),C.trunk,M.Wood)
+	for i,off in {V(0,0,0),V(3,-1,1.5),V(-3,-.5,-1.5),V(.5,1.5,-3),V(-1,.8,3)} do
+		part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(10+off.Y)*s,o.z+off.Z*s),i%2==0 and C.sakura or C.sakuraPale,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+	end
+end
+local function bridge(f)
+	local b=L.Bridge
+	local m=Instance.new("Model") m.Name="ArchBridge" m.Parent=f
+	local n=10
+	local seg=b.length/n
+	for i=1,n do
+		local t0=(i-.5)/n
+		local y=2.8+3.4*(1-(2*t0-1)^2)
+		local t1=(i)/n local t2=(i-1)/n
+		local y1=2.8+3.4*(1-(2*t1-1)^2) local y2=2.8+3.4*(1-(2*t2-1)^2)
+		local z=b.z-b.length*.5+(i-.5)*seg
+		local ang=math.atan2(y1-y2,seg)
+		local cf=CF(b.x,y,z)*A(-ang,0,0)
+		part(m,"Deck",V(b.width,.7,seg+.3),cf,C.woodLight,M.WoodPlanks)
+		for _,sd in {-1,1} do
+			part(m,"Rail",V(.35,.35,seg+.3),cf*CF(sd*(b.width*.5-.2),1.9,0),C.verm,M.WoodPlanks,{decor=true})
+			if i%2==1 then part(m,"Post",V(.6,2.4,.6),cf*CF(sd*(b.width*.5-.2),1.2,0),C.verm,M.WoodPlanks,{decor=true}) end
+		end
+		if i==3 or i==8 then for _,sd in {-1,1} do part(m,"Pier",V(1.8,9,1.8),CF(b.x+sd*(b.width*.5-.6),y-4.5,z),C.stoneDark,M.Slate) end end
+	end
+end
+local function waterfall(f)
+	local x,z=-236,176
+	local top=math.min(L.height(x,z),70)
+	local m=Instance.new("Model") m.Name="Waterfall" m.Parent=f
+	local sheet=part(m,"Sheet",V(10,top+2,1.4),CF(x+1.5,(top+2)*.5-2,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.55})
+	local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(top+2)*.5,0)
+	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=14 e.Lifetime=NumberRange.new(2,3.5)
+	e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(60,60) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,4),NumberSequenceKeypoint.new(1,12)})
+	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.7),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
+end
+local function anomaly(f,o)
+	local m=Instance.new("Model") m.Name="Anomaly_"..o.kind m.Parent=f
+	local y0=ground(o.x,o.z)+o.y
+	for i=1,o.n do
+		local a=i/o.n*math.pi*2
+		local s=part(m,"Shard",V(.9,3.8+(i%3),.9),CF(o.x+math.cos(a)*o.r,y0+(i%3)*1.2,o.z+math.sin(a)*o.r)*A(.3*i,a,.2),(i%2==0) and C.violet or C.crimson,M.Glass,{decor=true,noShadow=true,transparency=.2,tag="OF_Float"})
+		s:SetAttribute("cx",o.x) s:SetAttribute("cy",y0) s:SetAttribute("cz",o.z) s:SetAttribute("r",o.r) s:SetAttribute("a",a) s:SetAttribute("k",(i%3)+1)
+	end
+end
+local function arena(f)
+	local zn=L.Zones[4]
+	local m=Instance.new("Model") m.Name="RuinedArena" m.Parent=f
+	local y=ground(zn.x,zn.z)
+	cyl(m,"Floor",1.6,60,CF(zn.x,y+.8,zn.z),C.stoneDark,M.Basalt)
+	for i,r in {26,18,10} do
+		cyl(m,"Ring",.12,r*2,CF(zn.x,y+1.66+i*.01,zn.z),i==2 and C.crimson or C.stone,i==2 and M.Neon or M.Slate,{decor=true,noShadow=true})
+	end
+	cyl(m,"Sigil",.14,5,CF(zn.x,y+1.7,zn.z),C.crimson,M.Neon,{decor=true,noShadow=true}).Transparency=.35
+	for i=1,4 do part(m,"Step",V(10,.5,2),CF(zn.x,y+.3,zn.z-30-i*1.2+1.2)*A(0,0,0),C.stone,M.Slate) end
+end
+local function prop(f,o)
+	local y=ground(o.x,o.z)
+	local p
+	if o.kind=="Urn" then
+		p=cyl(f,"Urn",2.6,1.9,CF(o.x,y+1.3,o.z),C.stoneDark,M.Slate,{tag="OF_Destructible"})
+		p:SetAttribute("Hp",1)
+	else
+		p=part(f,"Crate",V(2.6,2.6,2.6),CF(o.x,y+1.3,o.z)*A(0,o.yaw,0),C.woodLight,M.WoodPlanks,{tag="OF_Destructible"})
+		p:SetAttribute("Hp",2)
+	end
+end
+local function dummy(f,d)
+	local rig=SS:FindFirstChild("OF_LabRig")
+	if not rig then return end
+	local model=rig:Clone()
+	model.Name=d.name
+	model.HumanoidRootPart.Anchored=true
+	model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
+	for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
+	local y=ground(d.x,d.z)+1.6
+	model:PivotTo(CF(V(d.x,y+3,d.z),V(d.faceX,y+3,d.faceZ)))
+	model.Parent=f
+	model:AddTag("OF_Dummy") model:AddTag("OF_Target")
+end
+
+function B.sanctuaryZone(f,W)
+	local s=W.sanctuary
+	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
+	p.CanQuery=false p.CanTouch=false
+	Tags:AddTag(p,"OF_Sanctuary")
+	local sp=Instance.new("SpawnLocation")
+	sp.Name="ShrineSpawn" sp.Anchored=true sp.Neutral=true sp.Duration=0 sp.Size=V(8,.4,8)
+	sp.CFrame=CF(W.spawn.x,ground(W.spawn.x,W.spawn.z)+.2,W.spawn.z) sp.Material=M.Slate sp.Color=C.stoneDark sp.Transparency=0
+	sp.Parent=f
+end
+
+-- Public: build everything. Idempotent via attribute. Returns stats table.
+function B.build(log)
+	log=log or function() end
+	if workspace:GetAttribute("OF_WorldBuilt") then return {skipped=true} end
+	workspace:SetAttribute("OF_WorldBuilt",true)
+	local t0=os.clock()
+	root=workspace:FindFirstChild("OF_World") or Instance.new("Folder") root.Name="OF_World" root.Parent=workspace
+	B.lighting()
+	local W=L.generate()
+	local errs=L.validate(W)
+	if #errs>0 then log("layout validation: "..table.concat(errs,"; ")) end
+	B.terrain()
+	log("terrain done "..("%.1fs"):format(os.clock()-t0))
+	local c={n=0}
+	local fStruct=folder("Structures") local fVeg=folder("Vegetation") local fLight=folder("Lanterns")
+	for _,o in W.torii do torii(fStruct,o) yield(1,4,c) end
+	shrine(fStruct,W.shrine,W.sanctuary) pagoda(fStruct,W.pagoda) arena(fStruct) bridge(fStruct) waterfall(fStruct)
+	for _,h in W.houses do house(fStruct,h) end
+	for _,p in W.pillars do pillar(fStruct,p) end
+	task.wait()
+	for _,o in W.lanterns do lantern(fLight,o) end
+	local n={n=0}
+	for _,o in W.bamboo do bamboo(fVeg,o,n) yield(1,60,c) end
+	for _,o in W.sakura do sakura(fVeg,o) yield(1,10,c) end
+	for _,r in W.rocks do
+		local y=ground(r.x,r.z)
+		part(fVeg,"Rock",V(r.s*1.6,r.s,r.s*1.3),CF(r.x,y+r.s*.35,r.z)*A(.1,r.yaw,.12),C.stone,M.Rock)
+	end
+	for _,o in W.props do prop(fStruct,o) end
+	for _,o in W.anomalies do anomaly(fStruct,o) end
+	B.sanctuaryZone(fStruct,W)
+	local fDummy=folder("Targets")
+	for _,d in W.dummies do dummy(fDummy,d) end
+	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,layoutErrors=#errs}
+	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
+	return stats
+end
+return B

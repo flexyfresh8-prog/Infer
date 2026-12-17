@@ -1,0 +1,280 @@
+{
+  "exportedAt": "2026-12-17",
+  "studioPlace": "ONE FRAME R6.rbxl",
+  "rig": "R6",
+  "placeFileIncluded": true,
+  "scripts": [
+    {
+      "path": "ReplicatedStorage.OneFrame.Camera",
+      "relative": "src/ReplicatedStorage/OneFrame/Camera.luau",
+      "class": "ModuleScript",
+      "sourceLength": 1845,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Cloth",
+      "relative": "src/ReplicatedStorage/OneFrame/Cloth.luau",
+      "class": "ModuleScript",
+      "sourceLength": 13701,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Combat",
+      "relative": "src/ReplicatedStorage/OneFrame/Combat.luau",
+      "class": "ModuleScript",
+      "sourceLength": 9442,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Config",
+      "relative": "src/ReplicatedStorage/OneFrame/Config.luau",
+      "class": "ModuleScript",
+      "sourceLength": 1778,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Console",
+      "relative": "src/ReplicatedStorage/OneFrame/Console.luau",
+      "class": "ModuleScript",
+      "sourceLength": 9333,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Contact",
+      "relative": "src/ReplicatedStorage/OneFrame/Contact.luau",
+      "class": "ModuleScript",
+      "sourceLength": 5765,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Dynamics",
+      "relative": "src/ReplicatedStorage/OneFrame/Dynamics.luau",
+      "class": "ModuleScript",
+      "sourceLength": 1679,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Equipment",
+      "relative": "src/ReplicatedStorage/OneFrame/Equipment.luau",
+      "class": "ModuleScript",
+      "sourceLength": 7181,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.FX",
+      "relative": "src/ReplicatedStorage/OneFrame/FX.luau",
+      "class": "ModuleScript",
+      "sourceLength": 9755,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Instrument",
+      "relative": "src/ReplicatedStorage/OneFrame/Instrument.luau",
+      "class": "ModuleScript",
+      "sourceLength": 9537,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Locomotion",
+      "relative": "src/ReplicatedStorage/OneFrame/Locomotion.luau",
+      "class": "ModuleScript",
+      "sourceLength": 18605,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Motion",
+      "relative": "src/ReplicatedStorage/OneFrame/Motion.luau",
+      "class": "ModuleScript",
+      "sourceLength": 10042,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Pilot",
+      "relative": "src/ReplicatedStorage/OneFrame/Pilot.luau",
+      "class": "ModuleScript",
+      "sourceLength": 9514,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Prediction",
+      "relative": "src/ReplicatedStorage/OneFrame/Prediction.luau",
+      "class": "ModuleScript",
+      "sourceLength": 3061,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Probe",
+      "relative": "src/ReplicatedStorage/OneFrame/Probe.luau",
+      "class": "ModuleScript",
+      "sourceLength": 3040,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Protocol",
+      "relative": "src/ReplicatedStorage/OneFrame/Protocol.luau",
+      "class": "ModuleScript",
+      "sourceLength": 4104,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Rig",
+      "relative": "src/ReplicatedStorage/OneFrame/Rig.luau",
+      "class": "ModuleScript",
+      "sourceLength": 6484,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Runtime",
+      "relative": "src/ReplicatedStorage/OneFrame/Runtime.luau",
+      "class": "ModuleScript",
+      "sourceLength": 8380,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Simulation",
+      "relative": "src/ReplicatedStorage/OneFrame/Simulation.luau",
+      "class": "ModuleScript",
+      "sourceLength": 10764,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ReplicatedStorage.OneFrame.Tuning",
+      "relative": "src/ReplicatedStorage/OneFrame/Tuning.luau",
+      "class": "ModuleScript",
+      "sourceLength": 1646,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerScriptService.Match",
+      "relative": "src/ServerScriptService/Match.server.luau",
+      "class": "Script",
+      "sourceLength": 5455,
+      "disabled": false,
+      "runContext": "Legacy"
+    },
+    {
+      "path": "ServerScriptService.OneFrameLab",
+      "relative": "src/ServerScriptService/OneFrameLab.server.luau",
+      "class": "Script",
+      "sourceLength": 163,
+      "disabled": false,
+      "runContext": "Legacy"
+    },
+    {
+      "path": "ServerScriptService.UnitTestRunner",
+      "relative": "src/ServerScriptService/UnitTestRunner.server.luau",
+      "class": "Script",
+      "sourceLength": 181,
+      "disabled": true,
+      "runContext": "Legacy"
+    },
+    {
+      "path": "ServerStorage.ContactChecks",
+      "relative": "src/ServerStorage/ContactChecks.luau",
+      "class": "ModuleScript",
+      "sourceLength": 6956,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.MotionChecks",
+      "relative": "src/ServerStorage/MotionChecks.luau",
+      "class": "ModuleScript",
+      "sourceLength": 2000,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.OneFrameGuide",
+      "relative": "src/ServerStorage/OneFrameGuide.luau",
+      "class": "ModuleScript",
+      "sourceLength": 2191,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.OneFrameLab",
+      "relative": "src/ServerStorage/OneFrameLab.luau",
+      "class": "ModuleScript",
+      "sourceLength": 3919,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.PeerChecks",
+      "relative": "src/ServerStorage/PeerChecks.luau",
+      "class": "ModuleScript",
+      "sourceLength": 4784,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.SimulationChecks",
+      "relative": "src/ServerStorage/SimulationChecks.luau",
+      "class": "ModuleScript",
+      "sourceLength": 4704,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.StrideChecks",
+      "relative": "src/ServerStorage/StrideChecks.luau",
+      "class": "ModuleScript",
+      "sourceLength": 1868,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.TerrainChecks",
+      "relative": "src/ServerStorage/TerrainChecks.luau",
+      "class": "ModuleScript",
+      "sourceLength": 1156,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.UnitTest.Cases.Foundation_Test",
+      "relative": "src/ServerStorage/UnitTest/Cases/Foundation_Test.luau",
+      "class": "ModuleScript",
+      "sourceLength": 2128,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "ServerStorage.UnitTest.RunUnitTest",
+      "relative": "src/ServerStorage/UnitTest/RunUnitTest.luau",
+      "class": "ModuleScript",
+      "sourceLength": 3992,
+      "disabled": null,
+      "runContext": null
+    },
+    {
+      "path": "StarterPlayer.StarterPlayerScripts.OneFrameClient",
+      "relative": "src/StarterPlayer/StarterPlayerScripts/OneFrameClient.client.luau",
+      "class": "LocalScript",
+      "sourceLength": 161,
+      "disabled": false,
+      "runContext": "Legacy"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "externalAssets": [],
+  "builtinTextures": [
+    "rbxasset://textures/particles/sparkles_main.dds",
+    "rbxasset://textures/particles/smoke_main.dds",
+    "rbxasset://textures/particles/fire_main.dds"
+  ],
+  "providedAssets": ["assets/originals/*.glb (sword, cape; unchanged)"],
+  "placeDependencies": ["ServerStorage.OF_LabRig (R6 dummy)", "ReplicatedStorage.OneFrame.Intent", "ReplicatedStorage.OneFrame.Frame"],
+  "runtimeCreated": ["ReplicatedStorage.OneFrame.Strike (RemoteEvent)", "Workspace.OF_World", "Workspace.OF_Local.OF_VFX"],
+  "tags": ["OF_Sanctuary", "OF_Target", "OF_Dummy", "OF_Sway", "OF_Float", "OF_Destructible"]
+}

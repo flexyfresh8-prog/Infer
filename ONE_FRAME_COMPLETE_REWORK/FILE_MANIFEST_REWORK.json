@@ -1,0 +1,304 @@
+{
+ "files": [
+  {
+   "path": "FILE_MANIFEST.json",
+   "bytes": 6912
+  },
+  {
+   "path": "FILE_MANIFEST_REWORK.json",
+   "bytes": 5668
+  },
+  {
+   "path": "LUNA_HANDOFF.md",
+   "bytes": 8572
+  },
+  {
+   "path": "MANIFEST.json",
+   "bytes": 8153
+  },
+  {
+   "path": "ONE FRAME R6.rbxl",
+   "bytes": 145519
+  },
+  {
+   "path": "README_FOR_GEMINI.md",
+   "bytes": 1132
+  },
+  {
+   "path": "assets/originals/cape.glb",
+   "bytes": 142272
+  },
+  {
+   "path": "assets/originals/tripo_model_79b0c94e-500d-4394-a601-3abcf6cb1f93_meshopt.glb",
+   "bytes": 27706024
+  },
+  {
+   "path": "default.project.json",
+   "bytes": 795
+  },
+  {
+   "path": "docs/ASSET_MANIFEST.json",
+   "bytes": 640
+  },
+  {
+   "path": "docs/INSTALL.md",
+   "bytes": 1603
+  },
+  {
+   "path": "docs/INTEGRATION.md",
+   "bytes": 2312
+  },
+  {
+   "path": "docs/ITERATION_LOG.md",
+   "bytes": 2309
+  },
+  {
+   "path": "docs/KNOWN_LIMITATIONS.md",
+   "bytes": 2453
+  },
+  {
+   "path": "docs/TESTING.md",
+   "bytes": 2000
+  },
+  {
+   "path": "docs/world_layout_validation.png",
+   "bytes": 71691
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Camera.luau",
+   "bytes": 1845
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Cloth.luau",
+   "bytes": 13701
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Combat.luau",
+   "bytes": 9442
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Config.luau",
+   "bytes": 1776
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Console.luau",
+   "bytes": 9396
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Contact.luau",
+   "bytes": 5765
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Dynamics.luau",
+   "bytes": 1679
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Equipment.luau",
+   "bytes": 7177
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/FX.luau",
+   "bytes": 9822
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Instrument.luau",
+   "bytes": 9554
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Locomotion.luau",
+   "bytes": 19075
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Motion.luau",
+   "bytes": 10060
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Pilot.luau",
+   "bytes": 9876
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Prediction.luau",
+   "bytes": 3897
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Probe.luau",
+   "bytes": 3040
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Protocol.luau",
+   "bytes": 4278
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Rig.luau",
+   "bytes": 6484
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Route/Reactions.luau",
+   "bytes": 3848
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Route/Routes.luau",
+   "bytes": 12906
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Runtime.luau",
+   "bytes": 8843
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Simulation.luau",
+   "bytes": 15786
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/Tuning.luau",
+   "bytes": 1645
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/CombatFX.luau",
+   "bytes": 6092
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/Director.luau",
+   "bytes": 8475
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/Palette.luau",
+   "bytes": 1220
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/Pool.luau",
+   "bytes": 4748
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/Slash.luau",
+   "bytes": 5790
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/SlashProfiles.luau",
+   "bytes": 3845
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/Sound.luau",
+   "bytes": 2614
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/VFX/Wind.luau",
+   "bytes": 7838
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/World/Atmosphere.luau",
+   "bytes": 4975
+  },
+  {
+   "path": "src/ReplicatedStorage/OneFrame/World/Layout.luau",
+   "bytes": 11922
+  },
+  {
+   "path": "src/ServerScriptService/Match.server.luau",
+   "bytes": 6065
+  },
+  {
+   "path": "src/ServerScriptService/OneFrameLab.server.luau",
+   "bytes": 163
+  },
+  {
+   "path": "src/ServerScriptService/UnitTestRunner.server.luau",
+   "bytes": 181
+  },
+  {
+   "path": "src/ServerScriptService/World.server.luau",
+   "bytes": 476
+  },
+  {
+   "path": "src/ServerStorage/CombatServer.luau",
+   "bytes": 9074
+  },
+  {
+   "path": "src/ServerStorage/ContactChecks.luau",
+   "bytes": 6956
+  },
+  {
+   "path": "src/ServerStorage/MotionChecks.luau",
+   "bytes": 2000
+  },
+  {
+   "path": "src/ServerStorage/OneFrameGuide.luau",
+   "bytes": 2196
+  },
+  {
+   "path": "src/ServerStorage/OneFrameLab.luau",
+   "bytes": 3974
+  },
+  {
+   "path": "src/ServerStorage/PeerChecks.luau",
+   "bytes": 4784
+  },
+  {
+   "path": "src/ServerStorage/SimulationChecks.luau",
+   "bytes": 5537
+  },
+  {
+   "path": "src/ServerStorage/StrideChecks.luau",
+   "bytes": 1868
+  },
+  {
+   "path": "src/ServerStorage/TerrainChecks.luau",
+   "bytes": 1156
+  },
+  {
+   "path": "src/ServerStorage/UnitTest/Cases/Foundation_Test.luau",
+   "bytes": 2128
+  },
+  {
+   "path": "src/ServerStorage/UnitTest/RunUnitTest.luau",
+   "bytes": 3992
+  },
+  {
+   "path": "src/ServerStorage/World/Builder.luau",
+   "bytes": 17168
+  },
+  {
+   "path": "src/StarterPlayer/StarterPlayerScripts/OneFrameClient.client.luau",
+   "bytes": 776
+  },
+  {
+   "path": "tests/headless/README.md",
+   "bytes": 251
+  },
+  {
+   "path": "tests/headless/build_bundle.py",
+   "bytes": 784
+  },
+  {
+   "path": "tests/headless/combat_tests.luau",
+   "bytes": 12621
+  },
+  {
+   "path": "tests/headless/dump_layout.luau",
+   "bytes": 1139
+  },
+  {
+   "path": "tests/headless/loader.luau",
+   "bytes": 907
+  },
+  {
+   "path": "tests/headless/run_all.sh",
+   "bytes": 224
+  },
+  {
+   "path": "tests/headless/shim.luau",
+   "bytes": 3214
+  },
+  {
+   "path": "tests/headless/vfx_tests.luau",
+   "bytes": 2671
+  },
+  {
+   "path": "tests/headless/world_tests.luau",
+   "bytes": 1334
+  },
+  {
+   "path": "tools/plot_layout.py",
+   "bytes": 1514
+  }
+ ]
+}

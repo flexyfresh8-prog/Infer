@@ -1,0 +1,200 @@
+{
+  "created": "2026-12-17",
+  "files": [
+    {
+      "path": "MANIFEST.json",
+      "bytes": 8153,
+      "sha256": "eb3751483fae41eda3ec6e2b79940e1508360577bf5b8a795b6a26839254a566"
+    },
+    {
+      "path": "ONE FRAME R6.rbxl",
+      "bytes": 145519,
+      "sha256": "058a07e486a5d47339adf979dde2bedd845ed4088afa689fd442bbec1fbe02eb"
+    },
+    {
+      "path": "README_FOR_GEMINI.md",
+      "bytes": 1132,
+      "sha256": "39e126d6cffc156467a6a48829cf5d4305d3e4f79432c215585e493d5e3a1338"
+    },
+    {
+      "path": "assets/originals/cape.glb",
+      "bytes": 142272,
+      "sha256": "a55eeddf52ce3d38cac089acaac3639bf0c5a832d6fd622acc4c527076f5d8cb"
+    },
+    {
+      "path": "assets/originals/tripo_model_79b0c94e-500d-4394-a601-3abcf6cb1f93_meshopt.glb",
+      "bytes": 27706024,
+      "sha256": "0c75b748a10fc14a37ec21495dc119557f427ffc5295e0bd51c230ed8579ea18"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Camera.luau",
+      "bytes": 1845,
+      "sha256": "6614bfcf2131eebc3c11eb4ba1520d2e63fb4cae9d937c5065c50898cd9e0a58"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Cloth.luau",
+      "bytes": 13701,
+      "sha256": "0ba6648e6463b4ce17485c91db22b49705b7fa13ab2b2e1e18b74b0578d3bdec"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Combat.luau",
+      "bytes": 9442,
+      "sha256": "acca5486115a8b4c931cf3a9324fe051083abe6e44c2140517d739f74e9b24b2"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Config.luau",
+      "bytes": 1778,
+      "sha256": "891f12fe1ef58dbf9980c0e9e772ff0bb8039cf5423488e604891601cf4b9a77"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Console.luau",
+      "bytes": 9347,
+      "sha256": "4a709d5d66c09ce2ac5072e342d941081b81de917c57b19adf593a8755bf1c2b"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Contact.luau",
+      "bytes": 5765,
+      "sha256": "336c51a89c612bfcb4f1676bd0069324d586657600f4a686ac0b77ba3d206310"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Dynamics.luau",
+      "bytes": 1679,
+      "sha256": "f47b685469e2d382b15d184a48b54b8f418d0eded72ac5d062df818ce48a0e30"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Equipment.luau",
+      "bytes": 7181,
+      "sha256": "71f60bb1c29b1a757c3201e118226af402d5e7014a0b7303d19c633978c8c8b9"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/FX.luau",
+      "bytes": 9755,
+      "sha256": "3ae415052ebf6302a3a55a6e2971bb463483b6eb075f616c928e90842d5aaf15"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Instrument.luau",
+      "bytes": 9554,
+      "sha256": "58beffea862b8c104012dd52171da2228c1bd4f4807ca2b9b366e7519971ae6e"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Locomotion.luau",
+      "bytes": 18605,
+      "sha256": "6beae6ed13a49049453a4bd6f153833c862a665c47ab5a840915a28a322a8053"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Motion.luau",
+      "bytes": 10042,
+      "sha256": "a86b7499dd23517833a3d1f23aa83570f4bc8d00ab40e228ba75818ceb85cb9c"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Pilot.luau",
+      "bytes": 9514,
+      "sha256": "72475bf331e601cd404ee1a08455830b140f5238cb262efbaa81173addf73f65"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Prediction.luau",
+      "bytes": 3061,
+      "sha256": "1e4ff192e20739d1f19da3d76fddf8c2d81c57ad2f6b6a3469f2d7fcc35d7bab"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Probe.luau",
+      "bytes": 3040,
+      "sha256": "78cb324b58fb181597351f8bc73c9490cea06cc5314efe5b9d4d46ea65b54630"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Protocol.luau",
+      "bytes": 4104,
+      "sha256": "4034163ac75603f9e7aa57517e708acd97f9d5b45c67e270a7ee2be958e3389a"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Rig.luau",
+      "bytes": 6484,
+      "sha256": "ff0afd0b9d39268dccb4f88c40a050052037bacf09bb27b98e221fcb5fd1f8fc"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Runtime.luau",
+      "bytes": 8380,
+      "sha256": "43e9f5be459dc469ed0a8b4fa7131f23468c5958a8cd7ca03f8ec52aef934990"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Simulation.luau",
+      "bytes": 10764,
+      "sha256": "2a27b8bde62dc4798a7bea696775f27b8b18912f37c44548158de44e389e15f5"
+    },
+    {
+      "path": "src/ReplicatedStorage/OneFrame/Tuning.luau",
+      "bytes": 1646,
+      "sha256": "0f04c7d7ea019a5d9c6e270a89811917bd0ae93f16313d0d0d4772c08577d71e"
+    },
+    {
+      "path": "src/ServerScriptService/Match.server.luau",
+      "bytes": 5455,
+      "sha256": "d900a09c7a0603ad55444a17de4b253631de75d81ff2cd6b71e86bc8d655915b"
+    },
+    {
+      "path": "src/ServerScriptService/OneFrameLab.server.luau",
+      "bytes": 163,
+      "sha256": "c3949a38ef4a1281854626e84b3ea841413cc9c6bc980f08673385888fcf3cae"
+    },
+    {
+      "path": "src/ServerScriptService/UnitTestRunner.server.luau",
+      "bytes": 181,
+      "sha256": "8287881be747142d5164e68fdaad21619e87ae313844670c6af19ca08930d0ed"
+    },
+    {
+      "path": "src/ServerStorage/ContactChecks.luau",
+      "bytes": 6956,
+      "sha256": "9f18f28fd11f5c885b5ecc6b42509c312b6b31835ae18feb2303e7c8aecd7b57"
+    },
+    {
+      "path": "src/ServerStorage/MotionChecks.luau",
+      "bytes": 2000,
+      "sha256": "a8daa3e30247c6077fa4f3a10fd10777d5e853bcbbb5ee6b1bd4079fe8dbc71d"
+    },
+    {
+      "path": "src/ServerStorage/OneFrameGuide.luau",
+      "bytes": 2196,
+      "sha256": "30f23a3018434e76a4ec96cb74eac869d11af521b433d086bbec5d431699e0dc"
+    },
+    {
+      "path": "src/ServerStorage/OneFrameLab.luau",
+      "bytes": 3919,
+      "sha256": "489b19fe20a5f2fc284ee1a56e7b1fdd6d6f2df3a5c63adffe85b6d9985126dc"
+    },
+    {
+      "path": "src/ServerStorage/PeerChecks.luau",
+      "bytes": 4784,
+      "sha256": "cd6c0c46dcea5c51b728a55eb498c6f7308b2ec969e292819499c9ad38a941ff"
+    },
+    {
+      "path": "src/ServerStorage/SimulationChecks.luau",
+      "bytes": 4704,
+      "sha256": "4227115df73e39ddb9f342ee5ee20a7ea3ef4d6c931ab5b9ab267e5bd70972e4"
+    },
+    {
+      "path": "src/ServerStorage/StrideChecks.luau",
+      "bytes": 1868,
+      "sha256": "1ddd46d59db4054544ab115ac6026c5a4ac841a8c323900b1976719d670c7085"
+    },
+    {
+      "path": "src/ServerStorage/TerrainChecks.luau",
+      "bytes": 1156,
+      "sha256": "437f3d4f9ceffaee2e2421c9ee7dbfa6330edd442504eb704412bc939963b135"
+    },
+    {
+      "path": "src/ServerStorage/UnitTest/Cases/Foundation_Test.luau",
+      "bytes": 2128,
+      "sha256": "88b1af0f0b17ebdba53b1f8e63817d4356257c9dd81ff07a84dcba7459073ead"
+    },
+    {
+      "path": "src/ServerStorage/UnitTest/RunUnitTest.luau",
+      "bytes": 3992,
+      "sha256": "61b660fd1d4d430aeaa6ff0ca88c33b991ba9787812a5ecd58e1a623f760b48d"
+    },
+    {
+      "path": "src/StarterPlayer/StarterPlayerScripts/OneFrameClient.client.luau",
+      "bytes": 161,
+      "sha256": "a9089cf64d7884f43757441fd419bacfbdd2d2c5934ef75df3303a2f620fb94e"
+    }
+  ]
+}
