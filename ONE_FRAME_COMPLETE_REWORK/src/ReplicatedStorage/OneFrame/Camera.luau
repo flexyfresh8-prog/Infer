@@ -26,11 +26,12 @@ function Camera:render(a,dt)
 	self.flash*=math.exp(-dt*28)
 	self.finish*=math.exp(-dt*12)
 	self.cc.Contrast=self.flash+self.finish*.25 self.cc.Brightness=self.flash*.52
-	if not a or not cam or cam.CameraType==Enum.CameraType.Scriptable then return end
+	if not a or not cam then return end
 	if self.cc.Parent~=cam then self.cc.Parent=cam end
 	local offset=D.drive(self.shake,Vector3.zero,32,.68,dt)
 	local speed=math.clamp((a.speed-15)/18,0,1)
-	local goal=(speed*3.15+a.dash*1.65-self.finish*6)*(self.c.ShakeReduced and .15 or 1)
+	local flight=if a.sim and a.sim.flightPhase>0 then math.clamp(a.speed/40,0,1)*4.5 else 0
+	local goal=(speed*3.15+a.dash*1.65+flight-self.finish*6)*(self.c.ShakeReduced and .15 or 1)
 	local zoom=D.drive(self.fov,goal,13,1,dt)
 	self.cam=cam
 	self.before=cam.CFrame self.beforeFov=cam.FieldOfView

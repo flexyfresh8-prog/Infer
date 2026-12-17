@@ -45,6 +45,8 @@ local function new(kind,folder)
 		o.hi.DepthMode=Enum.HighlightDepthMode.Occluded
 		o.hi.Enabled=false
 		p.Shape=Enum.PartType.Ball
+	elseif kind=="scar" then
+		p.Material=Enum.Material.Slate
 	elseif kind=="ghost" then
 		local mesh=Instance.new("BlockMesh",p) mesh.Scale=V(.97,.98,.97)
 	end
@@ -52,7 +54,7 @@ local function new(kind,folder)
 end
 function FX.new(folder,settings)
 	local self=setmetatable({folder=folder,c=settings,live={},pool={},tokens=C.ParticleRate,quality=1,frame=.016,used=0,total=0,peak=0,dropped=0},FX)
-	for k,count in {beam=12,dust=5,ring=3,flash=3,spark=25,ghost=12,debris=6} do
+	for k,count in {beam=12,dust=5,ring=3,flash=3,spark=25,ghost=12,debris=6,scar=6} do
 		self.pool[k]={}
 		for i=1,count do table.insert(self.pool[k],new(k,folder)) self.total+=1 end
 	end
@@ -69,7 +71,7 @@ function FX:take(kind,pos,life,color)
 	if not o and self.total<C.MaxEffects then o=new(kind,self.folder) self.total+=1 end
 	if not o then self.dropped+=1 return end
 	o.life=life o.age=0 o.at=pos o.p.Color=color o.p.CFrame=CF(pos)
-	if kind~="beam" and kind~="ring" and kind~="dust" then o.p.Material=Enum.Material.Neon end
+	if kind~="beam" and kind~="ring" and kind~="dust" and kind~="scar" then o.p.Material=Enum.Material.Neon end
 	o.p.Transparency=1 o.v=Vector3.zero
 	table.insert(self.live,o)
 	self.peak=math.max(self.peak,#self.live)
@@ -114,6 +116,15 @@ function FX:ring(at,n,radius,color,life)
 		beam.Color=ColorSequence.new(color)
 		beam.Enabled=true
 	end
+end
+function FX:scar(at,n,radius,color)
+	local o=self:take("scar",at,6,color)
+	if not o then return end
+	o.p.CFrame=CF(at+n*.04)*basis(n)
+	o.p.Size=V(radius*2,.08,radius*2)
+	o.p.Color=color
+	o.p.Transparency=.4
+	o.radius=radius
 end
 function FX:foot(hit,velocity,power)
 	if not hit or power<.11 or self.tokens<1 then return end
@@ -239,7 +250,12 @@ function FX:update(dt)
 			p.Transparency=if self.c.FlashReduced then .8 else x
 			o.light.Brightness=2.4*(1-x)
 			o.hi.FillTransparency=.56+.44*x o.hi.OutlineTransparency=x
-		elseif kind=="ghost" then p.Transparency=.58+x*.42 end
+		elseif kind=="ghost" then p.Transparency=.58+x*.42
+		elseif kind=="scar" then
+			p.Transparency=.4+x*.6
+			local r=o.radius*(1+x*.12)
+			p.Size=V(r*2,.08,r*2)
+		end
 	end
 end
 return FX

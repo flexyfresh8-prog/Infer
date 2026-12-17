@@ -63,6 +63,7 @@ function CombatFX:ground(pos,normal,heavy,owner)
 	local q=self.q
 	self.pool:burst(pos,normal,scaled({smoke=g.dust,shard=g.debris,wisp=g.dark,spark=g.debris},q),if heavy then 1.2 else .7,Pal.Crimson,owner)
 	self.fx:ring(pos+normal*.08,normal,g.radius,if heavy then Pal.CrimsonBright else Pal.Violet,if heavy then .45 else .3)
+	if self.q>.4 then self.fx:scar(pos,normal,g.radius*(heavy and .8 or .55),Pal.Black) end
 	if q>.35 then
 		local tangent=normal:Cross(Vector3.xAxis)
 		if tangent.Magnitude<.1 then tangent=normal:Cross(Vector3.zAxis) end

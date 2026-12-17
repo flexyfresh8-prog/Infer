@@ -14,6 +14,7 @@ local Pool=require(script.Parent.Pool)
 local Slash=require(script.Parent.Slash)
 local Wind=require(script.Parent.Wind)
 local CombatFX=require(script.Parent.CombatFX)
+local FlightFX=require(script.Parent.FlightFX)
 local Sound=require(script.Parent.Sound)
 local Profiles=require(script.Parent.SlashProfiles)
 
@@ -23,7 +24,7 @@ local KIND={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
 local STALE=.22 -- an event later than this past its time is skipped (late join / hitch)
 local LODQ={[0]=1,.6,.3}
 
-local R,pool,cfx,folder,conn
+local R,pool,cfx,ffx,folder,conn
 local rayParams=RaycastParams.new()
 rayParams.FilterType=Enum.RaycastFilterType.Exclude
 
@@ -33,6 +34,7 @@ function Director.start(runtime,parent)
 	folder=Instance.new("Folder") folder.Name="OF_VFX" folder.Parent=parent
 	pool=Pool.new(folder,16)
 	cfx=CombatFX.new(pool,R.fx,R.settings)
+	ffx=FlightFX.new(pool,R.fx,R.settings)
 	Sound.start(folder)
 	Director.pool,Director.fx=pool,cfx
 end
@@ -41,7 +43,7 @@ function Director.stop()
 	Sound.stop()
 	if pool then pool:destroy() pool=nil end
 	if folder then folder:Destroy() folder=nil end
-	cfx=nil
+cfx=nil ffx=nil
 end
 
 local function qualityOf(a)
@@ -52,7 +54,7 @@ end
 
 function Director.attach(a)
 	a.v={slash=Slash.new(a.equip),wind=Wind.new(a),equip=a.equip,seq=-1,events={},idx=1,
-		floor=true,vy=0,dash=0,chargeAt=0,chargeOn=false}
+		floor=true,vy=0,dash=0,chargeAt=0,chargeOn=false,flightPhase=0}
 end
 local function cancelRoute(v)
 	if v.slash then v.slash:cancel() end
@@ -123,6 +125,7 @@ function Director.update(a,dt,stamp)
 	end
 	local q=qualityOf(a)
 	cfx:setQuality(q)
+	if ffx then ffx:setQuality(q) end
 	local x=a.state
 	-- route timeline
 	if x.sequence~=v.seq then
@@ -167,8 +170,18 @@ function Director.update(a,dt,stamp)
 		if dir:Dot(root.CFrame.LookVector)<-.35 then cfx:dodge(root.Position,dir,a) else cfx:dash(root.Position,dir,a) end
 	end
 	v.dash=dashing
-	-- running wind
-	v.wind:update(dt,a.lod or 0,q)
+	-- flight phase edges -> FlightFX (takeoff / hover / landing)
+	local ph=(a.sim and a.sim.flightPhase) or 0
+	if ffx and ph~=v.flightPhase then
+		local prev=v.flightPhase
+		v.flightPhase=ph
+		if ph==1 then ffx:takeoff(a)
+		elseif prev>0 and ph==0 and a.floor then ffx:landing(a,math.clamp((a.land or 0)*1.4+.4,.4,1.6))
+		elseif ph==3 then Sound.play("Hover",a.rig.root.Position,.5) end
+	end
+	if ffx then ffx:update(a,dt,q,ph) end
+	-- running wind (flight mode strengthens the airflow ribbons)
+	v.wind:update(dt,a.lod or 0,q,if ph>0 then 1 else 0)
 end
 
 -- ===== server-authoritative strike events =====

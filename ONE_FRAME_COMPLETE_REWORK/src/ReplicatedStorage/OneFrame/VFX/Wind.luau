@@ -84,13 +84,15 @@ local function setAll(self,on)
 end
 
 -- lod: 0 full, 1 reduced, 2 minimal. quality 0..1 (FX.quality * settings.Quality)
-function Wind:update(dt,lod,quality)
+function Wind:update(dt,lod,quality,flight)
+	flight=flight or 0
 	local a=self.a
 	local vel=a.vel or Vector3.zero
 	local planar=V(vel.X,0,vel.Z)
 	local speed=planar.Magnitude
 	local target=math.clamp((speed-4)/(25-4),0,1)
 	if not a.floor then target*=.6 end
+	target=math.max(target,flight*.9)
 	-- fast rise, slow fall: wind builds quickly, bleeds off naturally
 	local rate=if target>self.s then 7 else 2.6
 	self.s+=(target-self.s)*(1-math.exp(-rate*dt))
@@ -118,7 +120,7 @@ function Wind:update(dt,lod,quality)
 	right=right.Unit
 	local upv=right:Cross(dir).Unit
 	-- Radius: gathers tight on acceleration, relaxes outward at steady sprint.
-	local radius=1.25+.9*s-.55*g
+	local radius=1.25+.9*s-.55*g-.4*flight
 	self.spin+=dt*(3+7*s)
 	local center=root.Position+up*.2
 	local count=if lod==0 then HELIX elseif lod==1 then 2 else 1
@@ -132,7 +134,7 @@ function Wind:update(dt,lod,quality)
 			local p0=center+dirOff*radius-dir*.3*s
 			local p1=center+dirOff*(radius+.35+.25*s)-dir*.3*s
 			h.a0.WorldPosition=p0 h.a1.WorldPosition=p1
-			h.t.Lifetime=.28+.34*s
+			h.t.Lifetime=.28+.34*s+.25*flight
 			h.t.WidthScale=NS({NK(0,.6+.8*s),NK(1,0)})
 		end
 	end

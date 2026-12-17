@@ -68,2123 +68,6 @@ local RaycastParams={new=function() return {} end}
 
 return {
 __shim={Vector3=Vector3,CFrame=CFrame},
-["ServerStorage/CombatServer"]=function(script,require)
--- ONE FRAME | Server-authoritative combat resolution for authored routes.
--- Called once per fixed tick from Match.server.luau after every Simulation.step.
--- Clients never report hits: they only send sanitized Intent packets (Protocol.sanitize).
--- This module:
---   * validates route + hit window timing from the SERVER's own simulation state
---   * sweeps the blade segment (3 sub-samples per tick) against victim capsules
---   * resolves parry / guard / hit, applies damage and authored reactions
---   * broadcasts one compact Strike event to nearby clients for VFX / camera
-local storage=game:GetService("ReplicatedStorage").OneFrame
-local Tags=game:GetService("CollectionService")
-local Players=game:GetService("Players")
-local S=require(storage.Simulation)
-local T=require(storage.Tuning)
-local D=require(storage.Dynamics)
-local Routes=require(storage.Route.Routes)
-local Rx=require(storage.Route.Reactions)
-local Motion=require(storage.Motion)
-
-local C={}
-C.Kind={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
-local V=Vector3.new
-local VIEW=185
-local BROAD=10
-local capsuleTop,capsuleBottom,capsuleRadius=1.1,-2.1,.95
-
-local strike -- RemoteEvent
-local targets={}   -- non-player hittable models: model -> {h=Humanoid,root=Part,react=nil,...}
-local sanctuaries={}
-local props={}     -- destructible BaseParts tagged OF_Destructible: part -> {hp,max,solid,transparency,restore}
-local PROP_RESPAWN=28
-
-function C.init(remote)
-	strike=remote
-	local function addTarget(m)
-		local h=m:FindFirstChildOfClass("Humanoid")
-		local r=m:FindFirstChild("HumanoidRootPart")
-		if h and r then targets[m]={model=m,h=h,root=r,home=r.CFrame,max=h.MaxHealth,s=S.new(r.Position,select(2,r.CFrame:ToOrientation())),regen=0} end
-	end
-	for _,m in Tags:GetTagged("OF_Target") do addTarget(m) end
-	Tags:GetInstanceAddedSignal("OF_Target"):Connect(addTarget)
-	Tags:GetInstanceRemovedSignal("OF_Target"):Connect(function(m) targets[m]=nil end)
-	local function addProp(p)
-		if p:IsA("BasePart") then
-			local hp=p:GetAttribute("Hp") or 2
-			props[p]={hp=hp,max=hp,solid=p.CanCollide,trans=p.Transparency,restore=0}
-		end
-	end
-	for _,p in Tags:GetTagged("OF_Destructible") do addProp(p) end
-	Tags:GetInstanceAddedSignal("OF_Destructible"):Connect(addProp)
-	Tags:GetInstanceRemovedSignal("OF_Destructible"):Connect(function(p) props[p]=nil end)
-	local function addSanct(p) if p:IsA("BasePart") then sanctuaries[p]=true end end
-	for _,p in Tags:GetTagged("OF_Sanctuary") do addSanct(p) end
-	Tags:GetInstanceAddedSignal("OF_Sanctuary"):Connect(addSanct)
-	Tags:GetInstanceRemovedSignal("OF_Sanctuary"):Connect(function(p) sanctuaries[p]=nil end)
-end
-
--- Sanctuary = any part tagged OF_Sanctuary whose box contains the point. No combat inside.
-local function inSanctuary(pos)
-	for p in sanctuaries do
-		if p.Parent then
-			local l=p.CFrame:PointToObjectSpace(pos)
-			local h=p.Size*.5
-			if math.abs(l.X)<=h.X and math.abs(l.Y)<=h.Y+6 and math.abs(l.Z)<=h.Z then return true end
-		end
-	end
-	return false
-end
-C.inSanctuary=inSanctuary
-
-local function broadcast(kind,at,attacker,victim,reaction,route,power)
-	if not strike then return end
-	local rid=if reaction then Rx.Ids[reaction] or 0 else 0
-	local routeId=Motion.AttackIds[route] or 0
-	for _,p in Players:GetPlayers() do
-		local c=p.Character
-		local root=c and c:FindFirstChild("HumanoidRootPart")
-		if root and (root.Position-at).Magnitude<VIEW then
-			strike:FireClient(p,kind,attacker,victim,rid,at,routeId,power or 1)
-		end
-	end
-end
-C.broadcast=broadcast
-
-local function bladeSamples(s)
-	local out={}
-	for _,f in {0,.5,1} do
-		out[#out+1]={s.oldBase:Lerp(s.base,f),s.oldTip:Lerp(s.tip,f)}
-	end
-	return out
-end
-
-local function victimFrame(vs)
-	local look=V(-math.sin(vs.yaw),0,-math.cos(vs.yaw))
-	return look
-end
-
-local function resolveVictim(att,vic,route,rname,point)
-	local as,vs=att.s,vic.s
-	if S.invulnerable(vs) then return end
-	local push=V(vs.pos.X-as.pos.X,0,vs.pos.Z-as.pos.Z)
-	if push.Magnitude<.05 then push=V(0,0,-1) end
-	push=push.Unit
-	local look=victimFrame(vs)
-	local toAtt=-push
-	local angle=math.deg(math.acos(math.clamp(look:Dot(toAtt),-1,1)))
-	local side=if look:Cross(toAtt).Y>=0 then 1 else -1
-	local vname,vt=S.routeOf(vs)
-	local vroute=vname and Routes.Routes[vname]
-	local at=point
-	-- Parry: precise window, frontal only.
-	if vroute and angle<100 and Routes.parryActive(vname,vt+1/T.Hz) then
-		S.openCounter(vs)
-		S.react(as,"Parried",-push.X,-push.Z,1,1)
-		vs.poise=0
-		broadcast(C.Kind.Parry,at,att.model,vic.model,"Parried",rname,1)
-		return "parry"
-	end
-	local guarding=vroute~=nil and Routes.guarding(vname,vt) and angle<100
-	local damage=route.damage or 0
-	local poiseDamage=route.poise or 0
-	local ctx={angle=angle,side=side,guarding=guarding,airborne=not vs.ground}
-	if guarding then
-		poiseDamage*=.8 damage*=.12
-	end
-	local poise,broken=Rx.poise(vs.poise,poiseDamage,100)
-	vs.poise=poise vs.lastHitClock=vs.clock
-	ctx.poiseBroken=broken
-	local reaction=Rx.select(route.reaction or "Light",ctx)
-	local def=Rx.Defs[reaction]
-	S.react(vs,reaction,push.X,push.Z,1,side)
-	if guarding and reaction~="GuardBreak" then
-		-- Guard stays up: the reaction pushes but must not cancel the guard pose.
-	end
-	if damage>0 and vic.h.Health>0 then vic.h:TakeDamage(damage) end
-	local kind=if reaction=="GuardBreak" then C.Kind.GuardBreak elseif guarding then C.Kind.Guard else C.Kind.Hit
-	broadcast(kind,at,att.model,vic.model,reaction,rname,def.power)
-	if vic.h.Health<=0 then broadcast(C.Kind.Death,at,att.model,vic.model,reaction,rname,1) end
-	-- Attacker feel: tiny hit-stop is cosmetic and sent to clients as def.hitstop; sim never pauses.
-	return "hit"
-end
-
--- Player vs player / dummy resolution for one attacker.
-local function attackerStep(att,list)
-	local s=att.s
-	local name,elapsed=S.routeOf(s)
-	if not name then att.hitStart=nil return end
-	local route=Routes.Routes[name]
-	if not route or not route.hit then return end
-	local active,box=Routes.hitActive(name,elapsed)
-	if not active then return end
-	if att.hitStart~=s.attackStart then att.hitStart=s.attackStart att.hitSet={} end
-	if att.h.Health<=0 or inSanctuary(s.pos) then return end
-	local samples=bladeSamples(s)
-	local function tryTarget(key,vic)
-		if att.hitSet[key] or vic.h.Health<=0 then return end
-		local vs=vic.s
-		if (vs.pos-s.pos).Magnitude>BROAD+box.reach*T.Length then return end
-		if inSanctuary(vs.pos) then return end
-		local a=vs.pos+V(0,capsuleBottom,0)
-		local b=vs.pos+V(0,capsuleTop,0)
-		local best,bestPoint
-		for _,seg in samples do
-			local base,tip=seg[1],seg[2]
-			if box.reach~=1 then tip=base+(tip-base)*box.reach end
-			local mid,dist=D.closest(base,tip,a,b)
-			if not best or dist<best then best=dist bestPoint=mid end
-		end
-		if best and best<=capsuleRadius+box.radius then
-			att.hitSet[key]=true
-			resolveVictim(att,vic,route,name,bestPoint)
-		end
-	end
-	for _,other in list do
-		if other~=att then tryTarget(other.player,other) end
-	end
-	for m,t in targets do
-		tryTarget(m,t)
-	end
-	-- destructible props: closest approach of any blade sample to the prop's centre
-	local heavy=route.class=="heavy" or route.class=="finisher"
-	for p,st in props do
-		if st.hp>0 and p.Parent and not att.hitSet[p] and (p.Position-s.pos).Magnitude<BROAD+box.reach*T.Length+p.Size.Magnitude then
-			local reach=p.Size.Magnitude*.5
-			for _,seg in samples do
-				local _,dist=D.closest(seg[1],seg[2],p.Position,p.Position)
-				if dist<=reach*.8+.5 then
-					att.hitSet[p]=true
-					st.hp-=if heavy then 2 else 1
-					if st.hp<=0 then
-						p.Transparency=1 p.CanCollide=false p.CanQuery=false
-						st.restore=os.clock()+PROP_RESPAWN
-						broadcast(C.Kind.Prop,p.Position,att.model,att.model,nil,name,math.clamp(reach/1.5,.5,2))
-					else
-						broadcast(C.Kind.Hit,p.Position,att.model,att.model,"LightHit",name,.6)
-					end
-					break
-				end
-			end
-		end
-	end
-end
-
-local function propUpkeep()
-	local t=os.clock()
-	for p,st in props do
-		if st.hp<=0 and t>=st.restore and p.Parent then
-			st.hp=st.max p.Transparency=st.trans p.CanCollide=st.solid p.CanQuery=true
-		end
-	end
-end
-local function targetUpkeep(dt,now)
-	propUpkeep()
-	for m,t in targets do
-		if not m.Parent then targets[m]=nil continue end
-		local s=t.s
-		-- Dummies are anchored fixtures: they run the same reaction sampler to move, then return home.
-		if S.reactionOf(s) then
-			s.clock+=1
-			local react,rt,def=S.reactionOf(s)
-			if react then
-				local speed,yaw=Rx.sample(react,rt+1/T.Hz*.5,1/T.Hz,s.reactPower,s.reactSide)
-				s.pos+=V(s.reactDirX,0,s.reactDirZ)*speed/T.Hz
-				s.yaw+=yaw/T.Hz
-				t.root.CFrame=CFrame.new(s.pos)*CFrame.Angles(0,s.yaw,0)
-			end
-			t.regen=now+3
-		else
-			s.clock+=1
-			if t.regen>0 and now>t.regen then
-				t.root.CFrame=t.home t.h.Health=t.max t.regen=0
-				local _,yaw=t.home:ToOrientation()
-				s.pos=t.home.Position s.yaw=yaw s.poise=0 s.invulnUntil=0
-			end
-		end
-	end
-end
-
--- Entry point: list = Match.server.luau record list (each has .s, .player, .model, .h)
-function C.step(list,now)
-	for _,att in list do
-		if att.h.Health>0 then attackerStep(att,list) end
-	end
-	targetUpkeep(1/T.Hz,now)
-end
-return C
-
-end,
-["ServerStorage/ContactChecks"]=function(script,require)
--- Contact and protocol regression checks. Each group is isolated and reports
--- its own failure instead of stopping the remaining checks.
-local V = Vector3.new
-
-return function(S, P, C)
-	local results = {}
-	local function group(name, run)
-		local ok, err = pcall(run)
-		table.insert(results, { name = name, ok = ok, error = if ok then nil else tostring(err) })
-	end
-	local function intent(fields)
-		local i = { move=V(0,0,0), yaw=0, attack=0, up=0,
-			step=false, jump=false, sprint=false, fly=false }
-		for k, v in fields or {} do i[k] = v end
-		return i
-	end
-	local function rec(now)
-		return { seq=0, stamp=now-.1, recv=now, budget=12, input=intent() }
-	end
-	local function accept(Pmod, r, now, seq, stamp, i)
-		return Pmod.accept(r, now, seq, stamp, i)
-	end
-
-	group("sweep high speed crossing", function()
-		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05)
-		assert(hit ~= nil, "crossing sweep missed blades")
-		assert(hit.time >= 0 and hit.time <= 1, "hit time outside frame")
-		assert(typeof(hit.point) == "Vector3" and typeof(hit.normal) == "Vector3", "missing contact geometry")
-		assert(math.abs(hit.normal.Magnitude-1) < 1e-4, "contact normal is not unit length")
-	end)
-
-	group("sweep start overlap", function()
-		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,-1,0),V(0,1,0),V(0,-1,0),V(0,1,0),.1)
-		assert(hit ~= nil and hit.time >= 0 and hit.time <= 1, "initial overlap not reported")
-	end)
-
-	group("sweep separated gap", function()
-		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,2,-3),V(0,2,3),V(0,2,-3),V(0,2,3),.1)
-		assert(hit == nil, "separated blades reported contact")
-	end)
-
-	group("sweep parallel and degenerate inputs", function()
-		local parallel = C.sweep(V(0,0,0),V(2,0,0),V(0,0,0),V(2,0,0),
-			V(0,.2,0),V(2,.2,0),V(0,.2,0),V(2,.2,0),.1)
-		assert(parallel == nil, "parallel separated blades reported contact")
-		local point = C.sweep(V(0,0,0),V(0,0,0),V(0,0,0),V(0,0,0),
-			V(0,1,-2),V(0,1,-2),V(0,-1,2),V(0,-1,2),.05)
-		assert(point == nil or (point.time >= 0 and point.time <= 1), "degenerate result has invalid time")
-	end)
-
-	group("sweep repeated input stability", function()
-		local args = { V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
-			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05 }
-		local a = C.sweep(table.unpack(args))
-		local b = C.sweep(table.unpack(args))
-		assert((a == nil) == (b == nil), "repeated result presence differed")
-		if a then
-			assert(math.abs(a.time-b.time) < 1e-6, "repeated hit time differed")
-			assert((a.point-b.point).Magnitude < 1e-5, "repeated contact point differed")
-			assert((a.normal-b.normal).Magnitude < 1e-5, "repeated normal differed")
-		end
-	end)
-
-	group("protocol rejects stale, future, NaN and malformed packets", function()
-		local now, valid = 10, intent()
-		local cases = {
-			{ seq=1, stamp=now-1, input=valid },
-			{ seq=1, stamp=now+.2, input=valid },
-			{ seq=0/0, stamp=now, input=valid },
-			{ seq=1, stamp=now, input={ move=V(0,0,0), aim=V(0,0,0), yaw=0,
-				attack=0, up=0, step=false, jump=false, sprint=false,
-				fly=false, aim=V(1,0,0), active=4, pos=V(1e6,1e6,1e6), vitality=0, impulse=V(1e6,0,0) } },
-		}
-		for _, c in cases do
-			local r = rec(now)
-			assert(accept(P,r,now,c.seq,c.stamp,c.input) == nil, "malicious packet accepted")
-		end
-	end)
-
-	group("protocol rejects replay and duplicate sequence", function()
-		local now, r, i = 10, rec(10), intent()
-		assert(accept(P,r,now,1,now,i) == true, "valid packet rejected")
-		assert(accept(P,r,now,1,now,i) == nil, "duplicate sequence accepted")
-		assert(accept(P,r,now,1,now-.01,i) == nil, "replayed sequence accepted")
-	end)
-
-	group("protocol token budget rate limit", function()
-		local now, r, i = 10, rec(10), intent()
-		local accepted = 0
-		for seq=1,20 do if accept(P,r,now,seq,now,i) then accepted += 1 end end
-		assert(accepted == 12, "initial token budget did not limit burst")
-		assert(accept(P,r,now+.1,21,now+.1,i) == true, "reasonable refill did not permit input")
-	end)
-
-	group("preset swing preserves bounded blade momentum", function()
-		local s=S.new(V(0,3,0),0)
-		S.step(s,intent({attack=S.AttackIds.Draw}),nil)
-		for _=1,8 do S.step(s,intent(),nil) end
-		local before=s.omega
-		assert(before.Magnitude>0 and s.lastAttackId==S.AttackIds.Draw, "preset did not accelerate the blade")
-		for _=1,8 do S.step(s,intent(),nil) end
-		assert(s.omega.Magnitude>0 and s.omega.Magnitude<=S.MaxOmega+1e-5, "blade momentum was lost or unbounded")
-	end)
-
-	group("protocol pack and unpack roundtrip", function()
-		local s = S.new(V(2,4,-3),.4)
-		for _=1,20 do S.step(s,intent({attack=1}),nil) end
-		local copy = P.unpack(P.pack(s))
-		assert((copy.pos-s.pos).Magnitude < .01, "position roundtrip changed")
-		assert((copy.vel-s.vel).Magnitude < .01, "velocity roundtrip changed")
-		assert((copy.omega-s.omega).Magnitude < .01, "omega roundtrip changed")
-		assert((copy.aim-s.aim).Magnitude < .01 and (copy.swingFrom-s.swingFrom).Magnitude < .01, "aim path roundtrip changed")
-		assert(copy.attackId==s.attackId and copy.lastAttackId==s.lastAttackId and copy.attackStart==s.attackStart, "preset state changed")
-		assert(copy.active==1 and copy.flight==s.flight and copy.weaponDrawn==s.weaponDrawn, "owner or equipment state changed")
-	end)
-
-	group("persistent contact remains inert at rest",function()
-		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
-		local previous
-		for j=1,180 do
-			local hit=C.check(a,b,previous)
-			assert(hit and hit.age==j and hit.new==(j==1) and hit.impulse.Magnitude==0)
-			previous=hit
-		end
-	end)
-	group("opposed contact transfers bounded momentum",function()
-		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
-		a.oldBase-=Vector3.zAxis a.oldTip-=Vector3.zAxis
-		local c=C.check(a,b,nil)
-		assert(c and c.impulse.Magnitude>.01)
-		C.respond(a,c.point,c.impulse) C.respond(b,c.point,-c.impulse)
-		assert((a.vel+b.vel).Magnitude<.001 and a.omega.Magnitude<=14)
-	end)
-	group("consume exact input order once per tick",function()
-		local r=rec(4) r.pending={} r.applied=0
-		local first=intent({jump=true,up=1})
-		assert(P.enqueue(r,4,2,4,intent({sprint=true}),first))
-		assert(r.applied==0)
-		local a=P.consume(r,4)
-		assert(a.jump and a.up==0 and r.applied==1)
-		local b=P.consume(r,4.02)
-		assert(not b.jump and b.sprint and r.applied==2)
-		assert(not P.enqueue(r,4.03,3,4.03,intent(),first))
-		assert(P.consume(r,4.04).sprint and r.applied==2)
-	end)
-	group("crossing blades cannot rebound twice on separation",function()
-		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
-		a.base=V(-1,0,.15) a.tip=V(1,0,.15)
-		a.oldBase=V(-1,0,-.32) a.oldTip=V(1,0,-.32)
-		b.base=V(0,-1,0) b.tip=V(0,1,0) b.oldBase=b.base b.oldTip=b.tip
-		local first=C.check(a,b,nil)
-		assert(first and first.new and first.impulse.Magnitude>.01)
-		a.oldBase=a.base a.oldTip=a.tip
-		a.base+=V(0,0,.31) a.tip+=V(0,0,.31)
-		local after=C.check(a,b,first)
-		assert(not after or after.impulse.Magnitude==0)
-	end)
-	return results
-end
-end,
-["ServerStorage/MotionChecks"]=function(script,require)
--- Offline fixed-dt replay against the same pose modules and world plane used by the lab.
-return function(root)
-	local Rig,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
-	local stats={}
-	for _,hz in {30,60,120} do
-		local dt=1/hz
-		local storage=Instance.new("Folder")
-		local model=game.ServerStorage.OF_LabRig:Clone()
-		model.Parent=storage
-		local rig=Rig.new(model)
-		local s=S.new(Vector3.new(12,3,12),0)
-		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
-		L.init(a)
-		local slip,support,rate,ms,dist,maxGap=0,0,0,0,0,0
-		local function advance(i)
-			local intent={move=Vector3.zero,yaw=0}
-			if i>=60 and i<135 then intent.move=-Vector3.zAxis end
-			if i>=135 and i<210 then intent.move=-Vector3.zAxis intent.sprint=true end
-			if i>=240 and i<291 then intent.yaw=1.38 end
-			if i==300 then intent.step=true intent.move=Vector3.xAxis end
-			if i==360 then intent.jump=true end
-			if i==420 or i==540 then intent.attack=S.AttackIds.Cross end
-			local prior=s.attackStart
-			S.step(s,intent,nil)
-			if s.attackStart~=prior and s.attackId>0 then M.start(a.state,S.AttackOrder[s.attackId],i/60,{force=true}) end
-		end
-		local tick=0
-		local start=os.clock()
-		for f=1,hz*10 do
-			local t=f*dt
-			while tick<math.floor(t*60+.001) do tick+=1 advance(tick) end
-			a.frame=S.root(s)+s.vel*(t-tick/60)
-			L.update(a,dt,t)
-			slip=math.max(slip,a.drift)
-			rate=math.max(rate,a.rig.peakRate)
-			if a.planted>0 then support+=1 end
-			local gap=(a.rig.goals.R*Vector3.new(0,-.335*a.rig.j.R.Part1.Size.Y,0)-s.grip-(a.frame.Position-s.pos)).Magnitude
-			maxGap=math.max(maxGap,gap)
-			assert(a.com.Magnitude<200 and a.pelvis.Magnitude<200)
-		end
-		ms=(os.clock()-start)*1000/(hz*10)
-		table.insert(stats,{hz=hz,meanMs=ms,slip=slip,angular=rate,lockFrames=support,stepCount=a.stepCount,corrections=a.corrected,maxGripGap=maxGap,finish=s.pos})
-		rig:destroy() storage:Destroy()
-	end
-	return stats
-end
-end,
-["ServerStorage/OneFrameGuide"]=function(script,require)
--- Studio reference. This module has no gameplay effects.
-return [==[
-# ONE FRAME · R6 laboratory
-
-Play in the existing Studio session. All movement and review are designed for the native StarterCharacter. Use a single local client for inspection. This place is a development build.
-
-## Desktop controls
-
-| Input | Action |
-| --- | --- |
-| Mouse | Orbit manually |
-| WASD and Shift | Travel and sprint |
-| Left mouse | Draw if sheathed; cross swing if drawn |
-| 1, 2, 3, 4 | Reverse, overhead, rising, diagonal swings |
-| E, R, Z, X, C | Thrust, heavy, lunge, turning, aerial swings |
-| G, V | Block pose, parry pose |
-| B | Sheathe sword |
-| Mouse wheel | Zoom |
-| Q | Directional Flash Step or aerial Sky Step when burst allows |
-| Space | Jump or ascend in flight |
-| F and left Control | Toggle flight and descend |
-| Left Alt | Release or recapture the pointer |
-| F4 | Open or close previews, tuning and diagnostics |
-
-The temporary test sword uses a configurable two-handed grip. Buttons select authored swing poses; the server simulates the blade along each preset trajectory with bounded torque. There is no direct limb steering, target lock or automatic defensive interception. Transfers, unarmed damage and elimination remain unfinished.
-
-## Review
-
-The Anchor on the center circle holds a stationary blade. Use the preset keys to review authored trajectories and physical contact. Inspect → Velocity and balance shows body direction, support normals, motion vectors and transient contact vectors. Inspect → Tip path plots recent samples. The HUD shows the current swing, burst, exertion, projected leg drift, estimated frame rate and local script time.
-
-Heavy and the other named actions are Studio-only visual studies. They cannot report hits to the server. The test sword and connected fabric rig exist in Play only. Effects start disabled. No gear template is needed.
-
-See docs/CURRENT_STATE.md for remaining work and docs/TEST_MATRIX.md for reproducible tests. The offline viewer in ONE FRAME - R6 Review/index.html includes stationary angles, adjustable playback speed, frame stepping and note export. The six short main videos each show normal and half-speed playback.
-]==]
-end,
-["ServerStorage/OneFrameLab"]=function(script,require)
--- Private Studio fixture. Built only on Play, completely absent in released servers.
-local Lab={}
-local CF,A,V,RGB=CFrame.new,CFrame.Angles,Vector3.new,Color3.fromRGB
-local deck,ink,teal,amber,white=RGB(39,53,64),RGB(24,35,46),RGB(71,195,181),RGB(237,142,71),RGB(200,213,207)
-function Lab.start()
-	local map=Instance.new("Model")
-	map.Name="ONE FRAME  |  R6 Studio Lab"
-	map.Parent=workspace
-	local function box(name,cf,size,color,solid,mat)
-		local p=Instance.new("Part")
-		p.Name=name p.Size=size p.Anchored=true p.CFrame=cf
-		p.Color=color p.Material=mat or Enum.Material.SmoothPlastic
-		p.CanCollide=solid==true p.CanQuery=solid==true p.CanTouch=false
-		p.CastShadow=solid==true p.Parent=map
-		return p
-	end
-	local function strip(x,z,w,d,color)
-		return box("Inlay",CF(x,1.018,z),V(w,.025,d),color)
-	end
-	local function mark(x,z,w,d,text,color)
-		local p=box("Mark",CF(x,1.047,z)*A(0,math.pi*.5,0),V(d,.016,w),deck)
-		local s=Instance.new("SurfaceGui")
-		s.Face=Enum.NormalId.Top s.SizingMode=Enum.SurfaceGuiSizingMode.PixelsPerStud
-		s.PixelsPerStud=36 s.Parent=p
-		local l=Instance.new("TextLabel")
-		l.Rotation=180 l.BackgroundTransparency=1 l.Size=UDim2.fromScale(1,1)
-		l.Font=Enum.Font.GothamBold l.TextScaled=true l.Text=text l.TextColor3=color
-		l.Parent=s
-	end
-	local function circle(x,z,r,col)
-		local count=40
-		for i=1,count do
-			local cf=CF(x,1.027,z)*A(0,math.pi*2*i/count,0)*CF(0,0,r)
-			box("Arc",cf,V(2*r*math.tan(math.pi/count)+.015,.02,.093),col)
-		end
-	end
-	box("Practice floor",CF(0,.49,-22),V(84,1.02,80),deck,true,Enum.Material.Concrete)
-	for i=-4,4 do strip(i*9,-22,.042,79,ink) end
-	for i=-6,1 do strip(0,i*9,83,.042,ink) end
-	strip(0,0,12.15,12.15,ink)
-	mark(0,-3.9,9,1.25,"O N E   F R A M E",white)
-	mark(0,3.78,6,.73,"R 6    /    M O T I O N",teal)
-	for _,x in {-5.5,5.5} do strip(x,0,.09,11,teal) end
-	circle(0,-20,10.1,white) circle(0,-20,9.73,teal)
-	circle(-21,-19,7.7,amber)
-	mark(0,-8.5,8.7,.93,"01     /     STRIKE",teal)
-	mark(-21,-9.76,10.8,1.03,"02     /     DEFLECT",amber)
-	mark(25,3,9,.95,"03     /     SPRINT",white)
-	mark(-13,-32,9,.96,"04     /     ASCENT",white)
-	for _,side in {-1,1} do
-		strip(11*side,-20,.078,22,ink)
-		box("Rail",CF(13*side,1.35,-42),V(.45,.72,28),ink,true)
-		for j=1,5 do
-			local x,z=side*(9+6*j),-51
-			if x>18 and x<32 then continue end
-			box("Pylon",CF(x,4.08,z),V(1.2,6.16,1.2),ink,true)
-			box("Band",CF(x,6.02,z),V(1.23,.38,1.23),side<0 and amber or teal)
-		end
-	end
-	box("Sprint track",CF(25,.49,-63),V(13,1.023,128),ink,true,Enum.Material.Asphalt)
-	for _,x in {19,31} do strip(x,-63,.144,127,teal) end
-	for n=1,12 do
-		local z=-10*n
-		strip(25,z,11.8,.083,n%5==0 and amber or white)
-		mark(29,z+1,1.81,.69,tostring(10*n),white)
-	end
-	for i=1,6 do
-		local h=i*.43
-		box("Step",CF(-13,1+h*.5,-33.5-2.28*i),V(8,h,2.28),i%2==0 and RGB(96,99,103) or RGB(112,116,121),true,Enum.Material.Rock)
-	end
-	box("Slope",CF(-22,2.1,-41)*A(math.rad(11),0,math.rad(4)),V(7,.35,14),RGB(153,111,71),true,Enum.Material.WoodPlanks)
-	local function dummy(name,x,z,scale,color)
-		local model=game.ServerStorage.OF_LabRig:Clone()
-		model.Name=name
-		model:ScaleTo(scale)
-		model["Body Colors"].TorsoColor3=color
-		model.HumanoidRootPart.Anchored=true
-		model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
-		for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
-		model:PivotTo(CF(x,1+3*scale,z)*A(0,math.pi,0))
-		model.Parent=map model:AddTag("OF_Dummy") if name~="Traverse" then model:AddTag("OF_Target") end
-		return model
-	end
-	dummy("Anchor",0,-16,1,RGB(45,122,129))
-	dummy("Counter",-21,-19,1.13,RGB(141,67,38))
-	local runner=dummy("Traverse",0,-26,.87,RGB(80,91,113))
-	local time=0
-	local conn
-	conn=game:GetService("RunService").Heartbeat:Connect(function(dt)
-		if not runner.Parent then conn:Disconnect() return end
-		time+=dt
-		local angle=time*1.32
-		runner:PivotTo(CF(7*math.sin(angle),3.61,-26)*A(0,math.pi-.58*math.cos(angle),0))
-	end)
-end
-return Lab
-end,
-["ServerStorage/PeerChecks"]=function(script,require)
--- Synthetic multi-actor checks for the server simulation and contact broad phase.
--- Timings exclude networking, replication, rendering, and Roblox scheduler work.
-
-return function(root)
-	local S = require(root.Simulation)
-	local P = require(root.Protocol)
-	local C = require(root.Contact)
-	local results = {}
-	local function run(name, callback)
-		local started = os.clock()
-		local ok, value = pcall(callback)
-		local row = { name=name, ok=ok, seconds=os.clock()-started }
-		if not ok then row.error=tostring(value) elseif type(value)=="table" then
-			for k,v in value do row[k]=v end
-		end
-		table.insert(results,row)
-	end
-	local V = Vector3.new
-	local function input(attack,move,yaw)
-		return {move=move or V(0,0,0),attack=attack or 0,yaw=yaw or 0,up=0,step=false,jump=false,sprint=false,fly=false}
-	end
-	local function actor(id, pos)
-		return { player={UserId=id}, s=S.new(pos,0), recv=os.clock(), seq=0,
-			stamp=os.clock(), budget=12, input=input() }
-	end
-	local function pairKey(a,b)
-		if a < b then return tostring(a).."/"..tostring(b) end
-		return tostring(b).."/"..tostring(a)
-	end
-	local function finiteVec(v)
-		return typeof(v)=="Vector3" and v.X==v.X and v.Y==v.Y and v.Z==v.Z
-			and v.Magnitude < 1e8
-	end
-	local function packet(actorRow, now, seq, i)
-		return P.accept(actorRow,now,seq,now,i)
-	end
-
-	run("mirrored crossing, hold, and disengage", function()
-		local a,b=actor(101,V(-1.4,3,0)),actor(202,V(1.4,3,0))
-		local cache={} local events,hold,final=0,0,0
-		for tick=1,240 do
-			local attackA=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Cross elseif tick==165 then S.AttackIds.Reverse else 0
-			local attackB=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Reverse elseif tick==165 then S.AttackIds.Cross else 0
-			S.step(a.s,input(attackA),nil)
-			S.step(b.s,input(attackB),nil)
-			cache=C.tick({a,b},cache)
-			for id,c in cache do
-				assert(id==pairKey(a.player.UserId,b.player.UserId),"unordered or incorrect pair key")
-				assert(finiteVec(c.impulse),"nonfinite impulse")
-				if c.new then events+=1 end
-				hold=math.max(hold,c.age) final=tick
-			end
-		end
-		assert(events>0 and hold>=2 and final<240,"preset swings did not contact or disengage")
-		assert(finiteVec(a.s.vel) and finiteVec(b.s.vel),"nonfinite actor velocity")
-		return {episodes=events,longest=hold,releasedAfter=final}
-	end)
-
-	run("sequence variation and respawn pair-cache isolation", function()
-		local oldA,oldB=actor(303,V(0,3,0)),actor(404,V(0,3,0))
-		local cache={ [pairKey(303,404)]={age=8,normal=V(1,0,0)} }
-		local now=os.clock()
-		for seq=1,6 do
-			local at=now+(seq-1)/60
-			assert(packet(oldA,at,seq,input(seq==1 and 1 or 0)),"valid sequence rejected")
-		end
-		local freshA,freshB=actor(505,V(0,3,0)),actor(606,V(0,3,0))
-		assert(cache[pairKey(505,606)]==nil,"respawn pair inherited previous cache")
-		local contacts=C.tick({freshA,freshB},cache)
-		for id,c in contacts do
-			assert(id==pairKey(505,606),"respawn emitted stale actor pair")
-			assert(not c.impulse or finiteVec(c.impulse),"respawn collision impulse invalid")
-		end
-		return { retainedOldPair=cache[pairKey(303,404)]~=nil }
-	end)
-
-	local function loadCase(count, dense)
-		local actors={}
-		local cols=math.ceil(math.sqrt(count))
-		for n=1,count do
-			local x=((n-1)%cols)*32
-			local z=math.floor((n-1)/cols)*32
-			if dense then x=((n-1)%4)*2; z=math.floor((n-1)/4)*2 end
-			actors[n]=actor(10000+n,V(x,3,z))
-		end
-		local cache,elapsed,distinct={}, {}, {}
-		for tick=1,120 do
-			local start=os.clock()
-			for n,a in ipairs(actors) do
-				local sway=(tick%12)*.002
-				S.step(a.s,input(tick%60==1 and S.AttackIds.Cross or 0,V(sway,0,.35)),nil)
-			end
-			local contacts=C.tick(actors,cache)
-			for id,c in contacts do
-				distinct[id]=true
-				assert(id==id:match("^%d+/%d+$"),"pair key is not ordered numeric IDs")
-				assert(not c.impulse or finiteVec(c.impulse),"nonfinite impulse")
-				assert(not c.impulse or c.impulse.Magnitude<=20.001,"impulse exceeded contact bound")
-				end
-			cache=contacts
-			elapsed[tick]=(os.clock()-start)*1000
-		end
-		table.sort(elapsed)
-		local total=0 for _,ms in elapsed do total+=ms end
-		local distinctCount=0 for _ in distinct do distinctCount+=1 end
-		return { synthetic=true, actorCount=count, ticks=120, dense=dense==true,
-			meanMilliseconds=total/#elapsed, maxMilliseconds=elapsed[#elapsed],
-			distinctPairContacts=distinctCount, contactedPairsCached=(function() local n=0 for _ in cache do n+=1 end return n end)(),
-			networkIncluded=false }
-	end
-
-	run("24 actor spatial-cell synthetic load",function() return loadCase(24,false) end)
-	run("32 actor spatial-cell synthetic load",function() return loadCase(32,false) end)
-	run("bounded dense 24 actor synthetic load",function() return loadCase(24,true) end)
-	return results
-end
-end,
-["ServerStorage/SimulationChecks"]=function(script,require)
--- Pure, deterministic regression checks for the simulation module.
--- Each case is isolated so one failure does not hide later results.
-local V = Vector3.new
-
-local function near(a, b, epsilon)
-	return math.abs(a - b) <= (epsilon or 1e-5)
-end
-
-local function sameVector(a, b, epsilon)
-	epsilon = epsilon or 1e-5
-	return (a - b).Magnitude <= epsilon
-end
-
-return function(S)
-	local results = { cases = {}, passed = 0, failed = 0 }
-	local function case(name, callback)
-		local started = os.clock()
-		local ok, err = pcall(callback)
-		local elapsed = os.clock() - started
-		local row = { name = name, ok = ok, seconds = elapsed }
-		if not ok then row.error = tostring(err)
-		results.failed += 1 else results.passed += 1 end
-		table.insert(results.cases, row)
-	end
-	local function fresh()
-		return S.new(V(0, 3, 0), 0)
-	end
-	local function replay()
-		local s = fresh()
-		for i = 1, 120 do
-			S.step(s, {
-				move = (i < 40 and V(0, 0, -1) or V(1, 0, 0)),
-				yaw = i < 60 and 0.2 or -0.15,
-				attack = if i % 48 == 1 then 1 + math.floor(i / 48) % S.AttackCount else 0,
-			}, nil)
-		end
-		return s
-	end
-
-	case("deterministic repeated input", function()
-		local a, b = replay(), replay()
-		assert(sameVector(a.pos, b.pos), "position diverged")
-		assert(sameVector(a.vel, b.vel), "velocity diverged")
-		assert(sameVector(a.omega, b.omega), "angular velocity diverged")
-		assert(sameVector(a.aim, b.aim), "aim diverged")
-		assert(a.active == b.active and a.burst == b.burst, "state diverged")
-	end)
-
-	case("preset swings keep bounded angular velocity", function()
-		local s=fresh()
-		S.step(s,{attack=S.AttackIds.Draw},nil)
-		for _=1,120 do S.step(s,{attack=0},nil) end
-		assert(s.weaponDrawn, "draw preset did not equip the sword")
-		for id=1,S.AttackIds.Draw-1 do
-			S.step(s,{attack=id},nil)
-			for _=1,90 do
-				S.step(s,{attack=0},nil)
-				assert(s.omega.Magnitude<=S.MaxOmega+1e-5,"swing exceeded omega limit")
-			end
-			assert(s.lastAttackId==id and s.active==1,"preset did not own the weapon")
-		end
-	end)
-
-	case("left click draws once, then starts the cross swing", function()
-		local s=fresh()
-		S.step(s,{attack=S.AttackIds.Cross},nil)
-		assert(s.lastAttackId==S.AttackIds.Draw and not s.weaponDrawn,"first click did not draw")
-		for _=1,120 do S.step(s,{attack=0},nil) end
-		assert(s.weaponDrawn,"draw did not complete")
-		S.step(s,{attack=S.AttackIds.Cross},nil)
-		assert(s.lastAttackId==S.AttackIds.Cross,"second click did not cross-swing")
-	end)
-
-	case("Light intent draws once, then starts the first combo route", function()
-		local s=fresh()
-		S.step(s,{attack=S.Intents.Light},nil)
-		assert(s.lastAttackId==S.AttackIds.Draw,"first Light did not draw")
-		for _=1,160 do S.step(s,{attack=0},nil) end
-		S.step(s,{attack=S.Intents.Light},nil)
-		assert(s.lastAttackId==S.AttackIds.Cross,"Light did not resolve to Cross")
-	end)
-
-	case("Strong intent resolves to a heavy route and a reaction cancels it", function()
-		local s=fresh()
-		S.step(s,{attack=S.AttackIds.Draw},nil)
-		for _=1,160 do S.step(s,{attack=0},nil) end
-		S.step(s,{attack=S.Intents.Strong},nil)
-		assert(s.lastAttackId~=0 and s.active==1,"Strong did not start a route")
-		S.react(s,"LightHit",0,1,1,0)
-		for _=1,3 do S.step(s,{attack=S.Intents.Light},nil) end
-		assert(S.reactionOf(s),"reaction not active")
-	end)
-
-	case("direct joint and aim fields do not steer", function()
-		local a,b=fresh(),fresh()
-		for i=1,90 do
-			local packet={move=V(0,0,-1),yaw=.2,attack=0}
-			S.step(a,packet,nil)
-			S.step(b,{move=packet.move,yaw=packet.yaw,attack=packet.attack,aim=V(2,1,1),active=4,drive=true},nil)
-		end
-		assert(sameVector(a.aim,b.aim) and a.active==1 and b.active==1, "untrusted limb fields affected the simulation")
-	end)
-
-	case("sustained flight does not spend burst", function()
-		local s = fresh()
-		s.burst=0
-		local burst = s.burst
-		for _ = 1, 180 do S.step(s, { fly = true, up = 1 }, nil) end
-		assert(s.flight == true, "flight did not remain enabled")
-		assert(s.burst >= burst and s.pos.Y>40, "flight consumed burst")
-	end)
-
-	case("vitality never heals", function()
-		local s = fresh()
-		s.vitality=42
-		local prior = s.vitality
-		for _ = 1, 300 do
-			S.step(s, { move = V(0, 0, -1), sprint = true, drive = true }, nil)
-			assert(s.vitality <= prior + 1e-6, "vitality increased")
-			prior = s.vitality
-		end
-	end)
-
-	case("jump transitions into step", function()
-		local s = fresh()
-		S.step(s, { jump = true }, nil)
-		local jumped = s.pos.Y > 3 or s.vel.Y > 0
-		S.step(s, {step=true, move=V(1,0,0)}, nil)
-		assert(jumped, "jump pulse had no effect")
-		assert(s.step == 1 and not s.ground, "step state missing after jump transition")
-	end)
-
-	case("step pulse respects cooldown", function()
-		local s = fresh()
-		S.step(s, { step = true }, nil)
-		local initial = s.step
-		local initialBurst = s.burst
-		local control=S.copy(s)
-		S.step(control, {}, nil)
-		S.step(s, { step = true }, nil)
-		assert(sameVector(s.pos, control.pos) and near(initialBurst,s.burst), "repeated pulse retriggered within cooldown")
-		assert(s.step == initial, "step state retriggered within cooldown")
-	end)
-
-	case("24 states repeated 60 Hz performance", function()
-		local states = {}
-		for i = 1, 24 do states[i] = fresh() end
-		local started = os.clock()
-		for frame = 1, 600 do
-			for i, s in ipairs(states) do
-				S.step(s, { move = V(0, 0, -1), yaw = 0.01 * (i % 5), drive = frame % 2 == 0 }, nil)
-			end
-		end
-		results.performance = {
-			states = #states,
-			framesPerState = 600,
-			steps = #states * 600,
-			seconds = os.clock() - started,
-		}
-	end)
-
-	return results
-end
-end,
-["ServerStorage/StrideChecks"]=function(script,require)
--- Offline real pose graph. Report sagittal angles in degrees with positive toward travel.
-return function(root)
-	local R,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
-	local results={}
-	for _,hz in {30,60,120} do
-		local model=game.ServerStorage.OF_LabRig:Clone()
-		local rig=R.new(model)
-		local s=S.new(Vector3.new(10,3,10),0)
-		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
-		L.init(a)
-		local info={fps=hz,front=0,back=0,split=0,drift=0,peak=0,avg=0,samples=0,walk=0,height=0,under=0}
-		local dt,tick=1/hz,0
-		local function pitch(k)
-			local cf=rig.goals[k]
-			return math.deg(math.atan2(cf.UpVector.Z,cf.UpVector.Y))
-		end
-		for f=1,hz*4 do
-			local t=f*dt
-			while tick<math.floor(t*60+.0001) do
-				tick+=1
-				S.step(s,{move=tick<193 and -Vector3.zAxis or Vector3.zero,sprint=tick>=60},nil)
-			end
-			a.frame=S.root(s)+s.vel*(t-tick/60)
-			L.update(a,dt,t)
-			local right,left=pitch("RF"),pitch("LF")
-			info.drift=math.max(info.drift,a.drift)
-			if t>.3 and t<.95 then info.walk=math.max(info.walk,math.abs(right-left)) end
-			if t>1.5 and t<3.16 then
-				info.front=math.max(info.front,right,left)
-				info.back=math.min(info.back,right,left)
-				info.split=math.max(info.split,math.abs(right-left))
-				info.avg+=math.abs(right-left) info.samples+=1
-				info.peak=math.max(info.peak,rig.peakRate)
-				for _,k in {"RF","LF"} do
-					local cf=rig.goals[k]
-					local clearance=cf.Y-cf.UpVector.Y-.5*(math.abs(cf.RightVector.Y)+math.abs(cf.LookVector.Y))
-					info.under=math.min(info.under,clearance) info.height=math.max(info.height,clearance)
-				end
-			end
-		end
-		info.avg/=info.samples
-		info.braked=a.mode=="Idle" and a.planted==2
-		info.finish=s.pos.Z
-		rig:destroy() model:Destroy()
-		table.insert(results,info)
-	end
-	return results
-end
-end,
-["ServerStorage/TerrainChecks"]=function(script,require)
--- Run in Studio's server during Play. Read-only world probes.
-return function()
-	local S=require(game.ReplicatedStorage.OneFrame.Simulation)
-	local v=Vector3.new
-	local tests={}
-	local function check(name,initial,dir,frames,expected)
-		local s=S.new(initial,0)
-		local p=RaycastParams.new()
-		p.RespectCanCollide=true
-		local minY,maxY=initial.Y,initial.Y
-		local peak=0
-		for i=1,frames do
-			S.step(s,{move=dir},p)
-			minY=math.min(minY,s.pos.Y) maxY=math.max(maxY,s.pos.Y)
-			if s.unembed then assert(s.linear.Magnitude==0,"correction generated momentum") end
-			peak=math.max(peak,s.correction.Magnitude)
-		end
-		local ok=expected(s,minY,maxY)
-		tests[name]={ok=ok,finish=s.pos,minY=minY,maxY=maxY,correction=peak}
-	end
-	check("railOverlap",v(-13,4,-30),-Vector3.zAxis,110,function(s,lo,hi) return lo>=3.98 and hi>6 end)
-	check("railApproach",v(-10,4,-30),-Vector3.xAxis,55,function(s,lo,hi) return s.pos.X> -12.78 and lo>3.98 and hi<4.1 end)
-	check("stairs",v(-11.3,4,-32),-Vector3.zAxis,102,function(s,lo,hi) return lo>3.98 and hi>6.5 end)
-	check("ramp",v(-22,4,-31),-Vector3.zAxis,80,function(s,lo,hi) return lo>3.98 and hi>5 end)
-	return tests
-end
-end,
-["ServerStorage/UnitTest/RunUnitTest"]=function(script,require)
--- RunUnitTest: discovers and runs unit test cases under ServerStorage.UnitTest.Cases.
--- Each case module returns: function(t) ... end, using t.test(name, fn) and t.expect.
--- Usage: require(ServerStorage.UnitTest.RunUnitTest)(filter, timeout)
---   filter   optional string; runs only case modules whose name contains it
---   timeout  optional seconds per case (default 5)
-local ServerStorage = game:GetService("ServerStorage")
-
-local function fmt(v)
-	if type(v) == "string" then return string.format("%q", v) end
-	return tostring(v)
-end
-
-local expect = {}
-function expect.equal(actual, expected)
-	if actual ~= expected then
-		error(string.format("expected %s, got %s", fmt(expected), fmt(actual)), 2)
-	end
-end
-function expect.truthy(value)
-	if not value then error(string.format("expected truthy, got %s", fmt(value)), 2) end
-end
-function expect.falsy(value)
-	if value then error(string.format("expected falsy, got %s", fmt(value)), 2) end
-end
-function expect.near(actual, expected, tolerance) -- use for floating point results
-	tolerance = tolerance or 1e-6
-	if type(actual) ~= "number" or math.abs(actual - expected) > tolerance then
-		error(string.format("expected %s within %s of %s", fmt(actual), fmt(tolerance), fmt(expected)), 2)
-	end
-end
-function expect.throws(fn) -- asserts fn raises; returns the error message
-	local ok, err = pcall(fn)
-	if ok then error("expected the function to throw, but it returned normally", 2) end
-	return err
-end
-function expect.deepEqual(actual, expected)
-	local function eq(a, b)
-		if a == b then return true end
-		if type(a) ~= "table" or type(b) ~= "table" then return false end
-		for k, v in pairs(a) do if not eq(v, b[k]) then return false end end
-		for k in pairs(b) do if a[k] == nil then return false end end
-		return true
-	end
-	if not eq(actual, expected) then error("tables are not deeply equal", 2) end
-end
-
--- Runs one test in isolation with a yield-based timeout.
--- A case that never yields (for example a tight infinite loop) cannot be
--- preempted; the timeout only bounds cases that yield while waiting.
-local function runOne(fn, timeout)
-	local done, ok, err = false, false, nil
-	local cpuStart = os.clock()
-	task.spawn(function()
-		ok, err = pcall(fn)
-		done = true
-	end)
-	local waited = 0
-	while not done and waited < timeout do
-		waited += task.wait()
-	end
-	local elapsed = waited > 0 and waited or (os.clock() - cpuStart)
-	if not done then
-		return "timeout", elapsed, string.format("exceeded %.1fs", timeout)
-	elseif ok then
-		return "pass", elapsed, nil
-	else
-		return "fail", elapsed, tostring(err)
-	end
-end
-
-return function(filter, timeout)
-	timeout = timeout or 5
-	local totals = { run = 0, passed = 0, failed = 0 }
-	local sessionStart = os.clock()
-
-	for _, module in ipairs(ServerStorage.UnitTest.Cases:GetDescendants()) do
-		if module:IsA("ModuleScript") and (filter == nil or string.find(module.Name, filter, 1, true)) then
-			local okRequire, caseFn = pcall(require, module)
-			if not okRequire or type(caseFn) ~= "function" then
-				totals.run += 1; totals.failed += 1
-				warn(string.format("[FAIL] %s | case did not return a function: %s", module.Name, tostring(caseFn)))
-			else
-				local t = { expect = expect }
-				function t.test(name, fn)
-					totals.run += 1
-					local status, elapsed, message = runOne(fn, timeout)
-					if status == "pass" then
-						totals.passed += 1
-						print(string.format("[PASS] %s > %s (%.3fs)", module.Name, name, elapsed))
-					else
-						totals.failed += 1
-						warn(string.format("[%s] %s > %s (%.3fs) | %s", string.upper(status), module.Name, name, elapsed, message))
-					end
-				end
-				local okRun, runErr = pcall(caseFn, t)
-				if not okRun then
-					totals.run += 1; totals.failed += 1
-					warn(string.format("[FAIL] %s | error while building cases: %s", module.Name, tostring(runErr)))
-				end
-			end
-		end
-	end
-
-	print(string.format("[SUMMARY] %d run, %d passed, %d failed, %.3fs", totals.run, totals.passed, totals.failed, os.clock() - sessionStart))
-	return totals
-end
-
-end,
-["ServerStorage/UnitTest/Cases/Foundation_Test"]=function(script,require)
-return function(t)
-	local r=game.ReplicatedStorage.OneFrame
-	local D,M=require(r.Dynamics),require(r.Motion)
-	local expect=t.expect
-	for _,z in {.45,1} do
-		t.test("spring response independent of step size "..z,function()
-			local u,v=D.step(0,1,6,13,z,.5)
-			for _,hz in {10,30,60,144,240} do
-				local x,y=0,1
-				for _=1,hz/2 do x,y=D.step(x,y,6,13,z,1/hz) end
-				expect.near(x,u,.00001)
-				expect.near(y,v,.00001)
-			end
-		end)
-	end
-	t.test("closest pair of finite blade segments",function()
-		local p,d=D.closest(-Vector3.xAxis,Vector3.xAxis,-Vector3.yAxis,Vector3.yAxis)
-		expect.near(p.Magnitude,0)
-		expect.near(d,0)
-		local _,gap=D.closest(Vector3.zero,Vector3.xAxis,Vector3.yAxis,Vector3.xAxis+Vector3.yAxis)
-		expect.near(gap,1)
-	end)
-	local base=require(r.Config).Weapon.Relaxed
-	t.test("every action fires once and returns to stance at 10 through 240 Hz",function()
-		for _,a in M.Moves do
-			for _,hz in {10,30,60,144,240} do
-				local s=M.new()
-				expect.truthy(M.start(s,a.name,0))
-				local n=0
-				for j=0,math.ceil(a.total*hz)+2 do
-					local p=M.sample(s,j/hz,base,1)
-					if s.strike then n+=1 end
-					for _,x in p do expect.truthy(math.abs(x)<1000) end
-				end
-				expect.equal(n,1)
-				expect.equal(s.move,nil)
-				expect.equal(s.phase,"Ready")
-			end
-		end
-	end)
-	t.test("feint interrupts anticipation continuously, late cancel rejected",function()
-		local s=M.new()
-		for i=1,300 do
-			local stamp=i*2
-			M.start(s,"Heavy",stamp)
-			local before=M.sample(s,stamp+.1,base,1)
-			expect.truthy(M.start(s,"Feint",stamp+.1))
-			local after=M.sample(s,stamp+.1,base,1)
-			for k=1,10 do expect.near(after[k],before[k]) end
-			M.sample(s,stamp+.6,base,1)
-			M.start(s,"Heavy",stamp+.7)
-			M.sample(s,stamp+1.12,base,1)
-			expect.falsy(M.start(s,"Feint",stamp+1.12))
-			expect.truthy(M.start(s,"Interrupt",stamp+1.12))
-			M.sample(s,stamp+1.6,base,1)
-		end
-	end)
-	t.test("no lost contact crossing an active window during a hitch",function()
-		local s=M.new()
-		M.start(s,"Parry",0)
-		M.sample(s,.22,base,1)
-		expect.equal(s.strike.name,"Parry")
-		M.sample(s,.23,base,1)
-		expect.equal(s.strike,nil)
-	end)
-end
-end,
-["ServerStorage/World/Builder"]=function(script,require)
--- ONE FRAME | World builder (server). Turns World/Layout data into Terrain + Parts.
--- Unverified in Studio (no Roblox runtime was available when this was written): see docs/KNOWN_LIMITATIONS.md.
--- Design rules: every placement comes from Layout (no random scatter here); structures are anchored,
--- non-colliding where decorative; only a limited number of PointLights exist; nothing glows except
--- small deliberate accents (lantern fire boxes, arena sigil, anomaly shards).
-local Tags=game:GetService("CollectionService")
-local Lighting=game:GetService("Lighting")
-local RS=game:GetService("ReplicatedStorage")
-local SS=game:GetService("ServerStorage")
-local L=require(RS.OneFrame.World.Layout)
-local B={}
-local V,CF,A=Vector3.new,CFrame.new,CFrame.Angles
-local RGB=Color3.fromRGB
-local M=Enum.Material
-local C={
-	stone=RGB(58,56,68), stoneDark=RGB(36,34,46), moss=RGB(44,58,52), wood=RGB(40,26,30), woodLight=RGB(74,50,44),
-	verm=RGB(122,30,42), roof=RGB(30,32,50), gold=RGB(170,138,80), paper=RGB(190,180,170), bamboo=RGB(52,76,60),
-	bambooLeaf=RGB(58,92,70), trunk=RGB(40,28,34), sakura=RGB(168,100,134), sakuraPale=RGB(206,150,170),
-	crimson=RGB(138,22,44), violet=RGB(104,52,176), fire=RGB(214,140,70),
-	pine=RGB(46,78,52), leaf=RGB(64,96,58), maple=RGB(178,60,48),
-}
-
-local CFG
-pcall(function() CFG=require(RS.OneFrame.Config) end)
-local PARTICLE_BUDGET=math.clamp((CFG and CFG.ParticleRate) or 120,40,220)
-local LIGHT_MAX=26
-local emitters=0
-local lit=0
-local vegN=0
-local function addLight(parent,range,brightness,color)
-	if lit>=LIGHT_MAX then return nil end
-	local l=Instance.new("PointLight") l.Range=range l.Brightness=brightness l.Color=color l.Shadows=false l.Parent=parent
-	lit+=1
-	return l
-end
-local function petals(parent,color,rate)
-	if emitters>=PARTICLE_BUDGET then return end
-	emitters+=1
-	local a=Instance.new("Attachment") a.Parent=parent
-	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/sparkles_main.dds"
-	e.Rate=rate e.Lifetime=NumberRange.new(4,7) e.Speed=NumberRange.new(.5,1.5) e.SpreadAngle=Vector2.new(180,180)
-	e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,.35),NumberSequenceKeypoint.new(1,.2)})
-	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.2),NumberSequenceKeypoint.new(.8,.4),NumberSequenceKeypoint.new(1,1)})
-	e.Color=ColorSequence.new(color) e.LightEmission=.15 e.Drag=1.5 e.Acceleration=Vector3.new(0,-1.2,0)
-	e.RotSpeed=NumberRange.new(-60,60) e.Rotation=NumberRange.new(0,360) e.LockedToPart=false e.Parent=a
-	return e
-end
-
-local root -- Folder in workspace
-local function folder(name,parent)
-	local f=Instance.new("Folder") f.Name=name f.Parent=parent or root return f
-end
-local function part(parent,name,size,cf,color,mat,o)
-	local p=Instance.new("Part")
-	p.Name=name p.Size=size p.CFrame=cf p.Color=color p.Material=mat or M.Slate
-	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=true p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
-	if o then
-		if o.shape then p.Shape=o.shape end
-		if o.transparency then p.Transparency=o.transparency end
-		if o.noShadow then p.CastShadow=false end
-		if o.collide~=nil then p.CanCollide=o.collide end
-		if o.tag then Tags:AddTag(p,o.tag) end
-	end
-	p.Parent=parent
-	return p
-end
-local function cyl(parent,name,h,d,cf,color,mat,o)
-	o=o or {} o.shape=Enum.PartType.Cylinder
-	-- Roblox cylinders run along X; rotate so the axis is vertical
-	return part(parent,name,V(h,d,d),cf*A(0,0,math.pi/2),color,mat,o)
-end
-local function ground(x,z) return L.height(x,z) end
-local function yield(n,every,counter) counter.n+=1 if counter.n%every==0 then task.wait() end end
-
--- ===== Lighting / sky =====
-function B.lighting()
-	Lighting.ClockTime=21.4 Lighting.Brightness=1.1 Lighting.GeographicLatitude=35
-	Lighting.Ambient=RGB(38,30,62) Lighting.OutdoorAmbient=RGB(46,38,76)
-	Lighting.ColorShift_Top=RGB(70,50,120) Lighting.EnvironmentDiffuseScale=.5 Lighting.EnvironmentSpecularScale=.4
-	Lighting.GlobalShadows=true Lighting.ShadowSoftness=.25
-	for _,c in Lighting:GetChildren() do if c:IsA("Atmosphere") then c:Destroy() end end
-	local a=Instance.new("Atmosphere")
-	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
-	a.Parent=Lighting
-	-- Grade/Bloom/DOF/SunRays are owned client-side by World/Atmosphere (quality-scaled). Server sets only
-	-- base light + atmosphere + sky here, so we never double-apply post effects.
-	for _,n in {"OF_CC","OF_Bloom","OF_DOF"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
-	local sky=Lighting:FindFirstChild("OF_Sky") or Instance.new("Sky") sky.Name="OF_Sky"
-	sky.SkyboxBk="rbxasset://textures/sky/sky51_bk.tex" sky.SkyboxDn="rbxasset://textures/sky/sky51_dn.tex"
-	sky.SkyboxFt="rbxasset://textures/sky/sky51_ft.tex" sky.SkyboxLf="rbxasset://textures/sky/sky51_lf.tex"
-	sky.SkyboxRt="rbxasset://textures/sky/sky51_rt.tex" sky.SkyboxUp="rbxasset://textures/sky/sky51_up.tex"
-	sky.StarCount=3000 sky.SunAngularSize=11 sky.MoonAngularSize=14 sky.Parent=Lighting
-end
-
--- ===== Terrain =====
-local function moisture(x,z) return math.noise(x/110+3.7,z/110,L.Seed*.001+5) end
-local function columnMaterial(x,z,h,top)
-	if top.road then return M.Cobblestone end
-	if top.river then return M.Mud end
-	if h>115 then return M.Snow end
-	if h>45 or top.slope>.75 then return M.Rock end
-	if top.near and h<L.BaseY+3 then return M.Sand end          -- gravel banks beside water
-	if top.slope>.5 and h>14 then return M.Slate end            -- scree at cliff feet
-	if h>22 then return M.Slate end
-	local zn=top.zone
-	if zn=="Sanctuary" then return M.Slate elseif zn=="Arena" or zn=="Ruins" then return M.Basalt
-	elseif zn=="Village" or zn=="Paddies" then return M.Ground end
-	if moisture(x,z)>.12 then return M.LeafyGrass end           -- lush forest floor
-	return M.Grass                                              -- drier grassland
-end
-function B.terrain(progress)
-	local T=workspace.Terrain
-	T:Clear()
-	T.WaterColor=RGB(38,52,74) T.WaterTransparency=.55 T.WaterReflectance=.6 T.WaterWaveSize=.12 T.WaterWaveSpeed=6
-	local step,half=L.Step,L.Half
-	local bottom=-24
-	local c={n=0}
-	for x=-half+step*.5,half,step do
-		for z=-half+step*.5,half,step do
-			local h=L.height(x,z)
-			local rd=L.riverDist(x,z)
-			local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
-			for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
-			local mat=columnMaterial(x,z,h,top)
-			local height=h-bottom
-			local cap=math.min(4,height)
-			local sub=mat
-			if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
-			if height>cap+.5 then
-				T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub)
-			end
-			T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
-			if rd<0 and h<L.BaseY-1 then -- river water
-				T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
-			end
-			yield(1,260,c)
-		end
-		if progress then progress(x) end
-	end
-end
-
--- ===== Structures =====
-local function torii(f,o)
-	local s=o.scale or 1
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Torii" m.Parent=f
-	local w,h=7.5*s,11*s
-	for _,sd in {-1,1} do
-		cyl(m,"Pillar",h,1.35*s,CF(o.x+sd*w*.5,y+h*.5,o.z),C.verm,M.WoodPlanks)
-		cyl(m,"Base",.9*s,1.8*s,CF(o.x+sd*w*.5,y+.45*s,o.z),C.stoneDark,M.Slate)
-	end
-	part(m,"Nuki",V(w+1.6*s,.9*s,.9*s),CF(o.x,y+h*.78,o.z),C.verm,M.WoodPlanks)
-	part(m,"Kasagi",V(w+5*s,1.2*s,1.5*s),CF(o.x,y+h+.5*s,o.z),C.wood,M.Wood)
-	for _,sd in {-1,1} do -- upturned tips
-		part(m,"Tip",V(2.2*s,1.1*s,1.4*s),CF(o.x+sd*(w*.5+2.6*s),y+h+.95*s,o.z)*A(0,0,-sd*.22),C.wood,M.Wood,{decor=true})
-	end
-	part(m,"Shimaki",V(w+5.4*s,.5*s,1.8*s),CF(o.x,y+h+1.3*s,o.z),C.roof,M.Slate,{decor=true})
-	-- gold fittings: restrained
-	for _,sd in {-1,1} do part(m,"Fitting",V(.5*s,.5*s,1.45*s),CF(o.x+sd*w*.5,y+h*.78,o.z),C.gold,M.Metal,{decor=true}) end
-end
-local function lantern(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Lantern" m.Parent=f
-	part(m,"Base",V(1.6,.6,1.6),CF(o.x,y+.3,o.z),C.stoneDark,M.Slate)
-	part(m,"Post",V(.8,3,.8),CF(o.x,y+2.1,o.z),C.stone,M.Slate)
-	part(m,"Box",V(1.5,1.4,1.5),CF(o.x,y+4.3,o.z),C.stoneDark,M.Slate)
-	local fire=part(m,"Flame",V(.9,.9,.9),CF(o.x,y+4.3,o.z),C.fire,o.lit and M.Neon or M.Slate,{decor=true,noShadow=true})
-	if o.lit then
-		fire.Transparency=.15
-		addLight(fire,16,.9,RGB(230,150,90))
-	else fire.Color=C.stoneDark end
-	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
-	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
-end
-local function gableRoof(m,cf,w,d,baseY,rh,col)
-	-- curved East-Asian profile: steep upper slope easing to a shallow, upturned eave (2 segments/side)
-	local over=2.8
-	local span=d+over*2
-	local half=span*.5
-	local W=w+over*2
-	local split=.55
-	local upY=rh*.72
-	local loY=rh*.28
-	local upZ=half*split
-	local loZ=half*(1-split)
-	for _,sd in {-1,1} do
-		local upPitch=math.atan2(upY,upZ)
-		local upLen=math.sqrt(upY*upY+upZ*upZ)+.4
-		part(m,"RoofUp",V(W,.8,upLen),cf*CF(0,baseY+rh-upY*.5,sd*upZ*.5)*A(sd*upPitch,0,0),col or C.roof,M.Slate)
-		local loPitch=math.atan2(loY,loZ)*.6
-		local loLen=math.sqrt(loY*loY+loZ*loZ)+.5
-		part(m,"RoofLo",V(W,.8,loLen),cf*CF(0,baseY+loY*.5,sd*(upZ+loZ*.5))*A(sd*loPitch,0,0),col or C.roof,M.Slate)
-		part(m,"Eave",V(W,.5,1.9),cf*CF(0,baseY+.1,sd*(half+.6))*A(-sd*.34,0,0),C.roof,M.Slate,{decor=true})
-		part(m,"Bracket",V(W,.4,.5),cf*CF(0,baseY-.35,sd*(half-.2)),C.wood,M.Wood,{decor=true})
-	end
-	part(m,"Ridge",V(W+.8,.8,1.3),cf*CF(0,baseY+rh+.3,0),C.stoneDark,M.Slate,{decor=true})
-	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.4,1.6,1.4),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
-end
-local function hipRoof(m,cf,w,rh,col)
-	-- four pitched faces + upturned corners for square pagoda tiers
-	local over=2.2
-	local half=w*.5+over
-	local pitch=math.atan2(rh,half)
-	local len=math.sqrt(rh*rh+half*half)+.4
-	for _,sd in {-1,1} do
-		part(m,"HipZ",V(w+over*2,.7,len),cf*CF(0,rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
-		part(m,"HipX",V(len,.7,w+over*2),cf*CF(sd*half*.5,rh*.5,0)*A(0,0,-sd*pitch),col or C.roof,M.Slate)
-	end
-	for _,sx in {-1,1} do for _,sz in {-1,1} do
-		part(m,"Horn",V(1.3,.6,1.3),cf*CF(sx*half,rh*.15,sz*half)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
-	end end
-end
-local function shrine(f,o,sanct)
-	local x,z=o.x,o.z
-	local y=ground(x,z)
-	local m=Instance.new("Model") m.Name="ShrineHall" m.Parent=f
-	for i=1,4 do part(m,"Step",V(o.w-2+ (4-i)*1.5,.6,2),CF(x,y+.3*i,z-o.d*.5-6+i*1.6),C.stone,M.Slate) end
-	part(m,"Platform",V(o.w+3,2.4,o.d+3),CF(x,y+1.2,z),C.stoneDark,M.Slate)
-	local top=y+2.4
-	for i=-2,2 do for _,sd in {-1,1} do
-		cyl(m,"Pillar",8,1.1,CF(x+i*(o.w*.5-1)*.5,top+4,z+sd*(o.d*.5-1)),C.verm,M.WoodPlanks)
-	end end
-	part(m,"BackWall",V(o.w-2,8,.8),CF(x,top+4,z+o.d*.5-1),C.wood,M.Wood)
-	part(m,"SideWallL",V(.8,8,o.d-2),CF(x-o.w*.5+1,top+4,z),C.wood,M.Wood)
-	part(m,"SideWallR",V(.8,8,o.d-2),CF(x+o.w*.5-1,top+4,z),C.wood,M.Wood)
-	part(m,"Beam",V(o.w+1,1,o.d+1),CF(x,top+8.5,z),C.wood,M.Wood)
-	gableRoof(m,CF(x,top,z),o.w,o.d,9,3.6)
-	-- offering box and a single warm accent
-	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
-	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
-	addLight(lamp,26,1.1,RGB(220,140,90))
-	-- sanctuary courtyard paving
-	for i=-3,3 do for j=-3,3 do
-		if (i+j)%2==0 then part(f,"Flag",V(9,.12,9),CF(sanct.x+i*10,ground(sanct.x+i*10,sanct.z+j*9)+.06,sanct.z-8+j*9),C.stone,M.Slate,{decor=true,noShadow=true}) end
-	end end
-end
-local function pagoda(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="TemplePagoda" m.Parent=f
-	part(m,"Plinth",V(40,2.5,34),CF(o.x,y+1.25,o.z),C.stoneDark,M.Slate)
-	for i=1,5 do part(m,"Stair",V(14,.8,2.2),CF(o.x,y+.4*i,o.z-17-(5-i)*2.2+4.4),C.stone,M.Slate) end
-	local base=y+2.5
-	local w=18
-	for t=1,4 do
-		local h=7
-		part(m,"Tier"..t,V(w,h,w),CF(o.x,base+h*.5,o.z),t%2==0 and C.wood or C.verm,M.WoodPlanks)
-		hipRoof(m,CF(o.x,base+h,o.z),w+2,2.6)
-		base+=h+1.6 w-=3
-	end
-	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
-	for i=1,3 do cyl(m,"Ring",.35,2.4-i*.5,CF(o.x,base+1.5+i*1.9,o.z),C.gold,M.Metal,{decor=true}) end
-	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
-	addLight(lamp,40,1.2,RGB(200,50,70))
-end
-local function house(f,h)
-	local y=ground(h.x,h.z)
-	local m=Instance.new("Model") m.Name="House" m.Parent=f
-	local cf=CF(h.x,y,h.z)*A(0,h.yaw,0)
-	local function p(name,size,off,color,mat,o) return part(m,name,size,cf*CF(off),color,mat,o) end
-	p("Foundation",V(h.w+1.4,1.4,h.d+1.4),V(0,.7,0),C.stoneDark,M.Slate)
-	p("Veranda",V(h.w+2.4,.5,2.4),V(0,1.5,-h.d*.5-1.2),C.woodLight,M.WoodPlanks)
-	for _,sx in {-1,1} do p("VerandaPost",V(.4,3,.4),V(sx*(h.w*.5+1),3,-h.d*.5-2.2),C.wood,M.Wood,{decor=true}) end
-	p("Walls",V(h.w,6,h.d),V(0,4.4,0),C.paper,M.Fabric)
-	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.4,.7),V(sx*h.w*.5,4.4,sz*h.d*.5),C.wood,M.Wood) end end
-	p("BandLo",V(h.w+.2,.5,h.d+.2),V(0,2.2,0),C.wood,M.Wood,{decor=true})
-	p("BandHi",V(h.w+.2,.5,h.d+.2),V(0,6.8,0),C.wood,M.Wood,{decor=true})
-	for _,sx in {-1,1} do
-		p("Shoji",V(.25,3,h.d*.55),V(sx*(h.w*.5+.12),4.6,0),C.paper,M.SmoothPlastic,{decor=true,noShadow=true})
-		for k=-1,1 do p("Mullion",V(.3,3,.12),V(sx*(h.w*.5+.14),4.6,k*h.d*.18),C.wood,M.Wood,{decor=true}) end
-		p("MullionH",V(.3,.12,h.d*.55),V(sx*(h.w*.5+.14),4.6,0),C.wood,M.Wood,{decor=true})
-	end
-	p("Step1",V(3.4,.5,1.4),V(0,.25,-h.d*.5-2.6),C.stone,M.Slate)
-	p("Step2",V(3,.5,1.2),V(0,.75,-h.d*.5-1.9),C.stone,M.Slate)
-	p("DoorFrame",V(3.2,4.8,.4),V(0,3.8,-h.d*.5-.05),C.wood,M.Wood,{decor=true})
-	p("Door",V(2.4,4.2,.25),V(0,3.5,-h.d*.5-.2),C.woodLight,M.Wood,{decor=true})
-	p("Noren",V(2.8,1.2,.1),V(0,5.6,-h.d*.5-.3),C.verm,M.Fabric,{decor=true,noShadow=true})
-	gableRoof(m,cf,h.w,h.d,7.8,3)
-end
-local function pillar(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="RuinPillar" m.Parent=f
-	cyl(m,"Shaft",o.h,2.4,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,o.lean*.6),C.stone,M.Slate)
-	part(m,"Base",V(3.4,.9,3.4),CF(o.x,y+.45,o.z),C.stoneDark,M.Slate)
-	if o.broken then
-		part(m,"Fallen",V(o.h*.45,2.2,2.2),CF(o.x+3,y+1.1,o.z+2)*A(0,.9,.15),C.stone,M.Slate,{decor=true})
-	else
-		part(m,"Capital",V(3.6,.9,3.6),CF(o.x,y+o.h+.2,o.z)*A(o.lean,0,o.lean*.6),C.stoneDark,M.Slate)
-	end
-end
-local function bamboo(f,o,counter)
-	local y=ground(o.x,o.z)
-	local s=cyl(f,"Bamboo",o.h,.55,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,-o.lean*.7),C.bamboo,M.Wood,{decor=true,noShadow=true,tag="OF_Sway"})
-	s.CanCollide=false
-	counter.n+=1
-	if counter.n%3==0 then
-		local lf=part(f,"Leaves",V(5,2.2,5),CF(o.x,y+o.h-1,o.z)*A(o.lean,0,-o.lean*.7),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-		lf.Size=V(5,2.2,5)
-	end
-end
-local function sakura(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	local m=Instance.new("Model") m.Name="Sakura" m.Parent=f
-	cyl(m,"Trunk",9*s,1.5*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.08),C.trunk,M.Wood)
-	for i,off in {V(0,0,0),V(3,-1,1.5),V(-3,-.5,-1.5),V(.5,1.5,-3),V(-1,.8,3)} do
-		part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(10+off.Y)*s,o.z+off.Z*s),i%2==0 and C.sakura or C.sakuraPale,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
-	end
-	return m
-end
-local function bridge(f)
-	local b=L.Bridge
-	local m=Instance.new("Model") m.Name="ArchBridge" m.Parent=f
-	local n=10
-	local seg=b.length/n
-	for i=1,n do
-		local t0=(i-.5)/n
-		local y=2.8+3.4*(1-(2*t0-1)^2)
-		local t1=(i)/n local t2=(i-1)/n
-		local y1=2.8+3.4*(1-(2*t1-1)^2) local y2=2.8+3.4*(1-(2*t2-1)^2)
-		local z=b.z-b.length*.5+(i-.5)*seg
-		local ang=math.atan2(y1-y2,seg)
-		local cf=CF(b.x,y,z)*A(-ang,0,0)
-		part(m,"Deck",V(b.width,.7,seg+.3),cf,C.woodLight,M.WoodPlanks)
-		for _,sd in {-1,1} do
-			part(m,"Rail",V(.35,.35,seg+.3),cf*CF(sd*(b.width*.5-.2),1.9,0),C.verm,M.WoodPlanks,{decor=true})
-			if i%2==1 then part(m,"Post",V(.6,2.4,.6),cf*CF(sd*(b.width*.5-.2),1.2,0),C.verm,M.WoodPlanks,{decor=true}) end
-		end
-		if i==3 or i==8 then for _,sd in {-1,1} do part(m,"Pier",V(1.8,9,1.8),CF(b.x+sd*(b.width*.5-.6),y-4.5,z),C.stoneDark,M.Slate) end end
-	end
-end
-local function waterfall(f)
-	local x,z=-236,176
-	local top=math.min(L.height(x,z),70)
-	local m=Instance.new("Model") m.Name="Waterfall" m.Parent=f
-	local sheet=part(m,"Sheet",V(10,top+2,1.4),CF(x+1.5,(top+2)*.5-2,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.55})
-	local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(top+2)*.5,0)
-	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=14 e.Lifetime=NumberRange.new(2,3.5)
-	e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(60,60) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,4),NumberSequenceKeypoint.new(1,12)})
-	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.7),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
-	local pool=cyl(m,"PlungePool",.6,16,CF(x+1.5,ground(x+1.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
-	pool.CanQuery=false pool.CanTouch=false
-end
-local function anomaly(f,o)
-	local m=Instance.new("Model") m.Name="Anomaly_"..o.kind m.Parent=f
-	local y0=ground(o.x,o.z)+o.y
-	for i=1,o.n do
-		local a=i/o.n*math.pi*2
-		local s=part(m,"Shard",V(.9,3.8+(i%3),.9),CF(o.x+math.cos(a)*o.r,y0+(i%3)*1.2,o.z+math.sin(a)*o.r)*A(.3*i,a,.2),(i%2==0) and C.violet or C.crimson,M.Glass,{decor=true,noShadow=true,transparency=.2,tag="OF_Float"})
-		s:SetAttribute("cx",o.x) s:SetAttribute("cy",y0) s:SetAttribute("cz",o.z) s:SetAttribute("r",o.r) s:SetAttribute("a",a) s:SetAttribute("k",(i%3)+1)
-	end
-end
-local function arena(f)
-	local zn=L.Zones[4]
-	local m=Instance.new("Model") m.Name="RuinedArena" m.Parent=f
-	local y=ground(zn.x,zn.z)
-	cyl(m,"Floor",1.6,60,CF(zn.x,y+.8,zn.z),C.stoneDark,M.Basalt)
-	for i,r in {26,18,10} do
-		cyl(m,"Ring",.12,r*2,CF(zn.x,y+1.66+i*.01,zn.z),i==2 and C.crimson or C.stone,i==2 and M.Neon or M.Slate,{decor=true,noShadow=true})
-	end
-	cyl(m,"Sigil",.14,5,CF(zn.x,y+1.7,zn.z),C.crimson,M.Neon,{decor=true,noShadow=true}).Transparency=.35
-	for i=1,4 do part(m,"Step",V(10,.5,2),CF(zn.x,y+.3,zn.z-30-i*1.2+1.2)*A(0,0,0),C.stone,M.Slate) end
-end
-local function prop(f,o)
-	local y=ground(o.x,o.z)
-	local p
-	if o.kind=="Urn" then
-		p=cyl(f,"Urn",2.6,1.9,CF(o.x,y+1.3,o.z),C.stoneDark,M.Slate,{tag="OF_Destructible"})
-		p:SetAttribute("Hp",1)
-	else
-		p=part(f,"Crate",V(2.6,2.6,2.6),CF(o.x,y+1.3,o.z)*A(0,o.yaw,0),C.woodLight,M.WoodPlanks,{tag="OF_Destructible"})
-		p:SetAttribute("Hp",2)
-	end
-end
-local function dummy(f,d)
-	local rig=SS:FindFirstChild("OF_LabRig")
-	if not rig then return end
-	local model=rig:Clone()
-	model.Name=d.name
-	model.HumanoidRootPart.Anchored=true
-	model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
-	for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
-	local y=ground(d.x,d.z)+1.6
-	model:PivotTo(CF(V(d.x,y+3,d.z),V(d.faceX,y+3,d.faceZ)))
-	model.Parent=f
-	model:AddTag("OF_Dummy") model:AddTag("OF_Target")
-end
-
-local function ricePaddy(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="RicePaddy" m.Parent=f
-	local cf=CF(o.x,y,o.z)*A(0,o.yaw,0)
-	part(m,"Berm",V(o.w+1.2,.8,o.d+1.2),cf*CF(0,.4,0),C.moss,M.Ground)
-	local w=part(m,"Water",V(o.w,.3,o.d),cf*CF(0,.78,0),RGB(70,96,110),M.SmoothPlastic,{decor=true,transparency=.35,noShadow=true})
-	w.CanQuery=false w.CanTouch=false
-	local rows=math.floor(o.d/2.2)
-	for i=1,rows do
-		part(m,"Shoots",V(o.w-1,.9,.5),cf*CF(0,1.2,-o.d*.5+i*2.2-1.1),C.bambooLeaf,M.Grass,{decor=true,noShadow=true})
-	end
-end
-local function pond(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Pond" m.Parent=f
-	cyl(m,"Bed",1.2,o.r*2,CF(o.x,y-.4,o.z),C.stoneDark,M.Mud)
-	local water=cyl(m,"Water",.4,o.r*2-1,CF(o.x,y+.1,o.z),RGB(64,90,108),M.SmoothPlastic,{decor=true,transparency=.3,noShadow=true})
-	water.CanQuery=false water.CanTouch=false
-	for i=1,12 do local a=i/12*6.283 part(m,"Rim",V(2,1,1.6),CF(o.x+math.cos(a)*o.r,y+.3,o.z+math.sin(a)*o.r)*A(0,a,0),C.stone,M.Rock,{decor=true}) end
-	if emitters<PARTICLE_BUDGET then
-		emitters+=1
-		local a=Instance.new("Attachment") a.Parent=water
-		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=5 e.Lifetime=NumberRange.new(3,5)
-		e.Speed=NumberRange.new(.2,.6) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,7)})
-		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.8),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(150,160,190)) e.LightEmission=.05 e.Parent=a
-	end
-end
-local function stoneStairs(f,o)
-	local m=Instance.new("Model") m.Name="StoneStairs" m.Parent=f
-	for i=1,o.steps do
-		local t=(i-.5)/o.steps
-		local y=o.y0+(o.y1-o.y0)*t
-		part(m,"Step",V(10,.7,2.2),CF(o.x,y+.35,o.z+(i-o.steps*.5)*2.0*o.dir),C.stone,M.Slate)
-	end
-end
-local function mapleTree(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	local m=Instance.new("Model") m.Name="Maple" m.Parent=f
-	cyl(m,"Trunk",8*s,1.3*s,CF(o.x,y+4*s,o.z)*A(.04,0,.06),C.trunk,M.Wood)
-	for i,off in {V(0,0,0),V(2.6,-.6,1.2),V(-2.6,-.3,-1.2),V(.4,1.2,-2.4)} do
-		part(m,"Canopy",V(6.5*s,3.8*s,6.5*s),CF(o.x+off.X*s,y+(9+off.Y)*s,o.z+off.Z*s),i%2==0 and C.maple or C.crimson,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
-	end
-	return m
-end
-local function forestTree(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	local m=Instance.new("Model") m.Name="Forest_"..o.kind m.Parent=f
-	if o.kind=="pine" then
-		cyl(m,"Trunk",12*s,1.1*s,CF(o.x,y+6*s,o.z),C.trunk,M.Wood)
-		for i=1,3 do
-			local r=(4.5-i*1.1)*s
-			part(m,"Tier",V(r*2,3*s,r*2),CF(o.x,y+(7+i*2.6)*s,o.z),C.pine,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-		end
-	else
-		local col=if o.kind=="maple" then C.maple else C.leaf
-		cyl(m,"Trunk",9*s,1.3*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.07),C.trunk,M.Wood)
-		for i,off in {V(0,0,0),V(2.8,-.5,1.4),V(-2.8,-.4,-1.4),V(.5,1.3,-2.6)} do
-			part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(9.5+off.Y)*s,o.z+off.Z*s),col,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
-		end
-	end
-	return m
-end
-local function well(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="Well" m.Parent=f
-	cyl(m,"Ring",2,4,CF(o.x,y+1,o.z),C.stone,M.Slate)
-	cyl(m,"Water",.2,3,CF(o.x,y+1.6,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
-	for _,sd in {-1,1} do part(m,"Post",V(.5,4,.5),CF(o.x+sd*1.8,y+3,o.z),C.wood,M.Wood) end
-	part(m,"Beam",V(4.4,.5,.6),CF(o.x,y+5,o.z),C.wood,M.Wood)
-	gableRoof(m,CF(o.x,y+5,o.z),4.4,3,0,1.4)
-end
-local function groundcover(f,o)
-	local y=ground(o.x,o.z)
-	local s=o.s
-	if o.kind=="fern" then
-		for i=1,3 do local a=i/3*6.283 part(f,"Fern",V(1.6*s,.5*s,.5*s),CF(o.x+math.cos(a)*.6*s,y+.3*s,o.z+math.sin(a)*.6*s)*A(0,a,.3),C.bambooLeaf,M.Grass,{decor=true,noShadow=true}) end
-	elseif o.kind=="tuft" then
-		part(f,"Tuft",V(1.4*s,.9*s,1.4*s),CF(o.x,y+.4*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball})
-	elseif o.kind=="scree" then
-		for i=1,3 do part(f,"Scree",V(.9*s,.6*s,.8*s),CF(o.x+(i-2)*.7*s,y+.3*s,o.z+(i%2)*.5*s)*A(.2,i,.1),C.stone,M.Rock,{decor=true}) end
-	else
-		part(f,"Bush",V(2.2*s,1.4*s,2.2*s),CF(o.x,y+.7*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-	end
-end
-local function fallenLog(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="FallenLog" m.Parent=f
-	local p=Instance.new("Part") p.Name="Log" p.Shape=Enum.PartType.Cylinder p.Size=V(o.len,1.1,1.1)
-	p.Anchored=true p.Color=C.trunk p.Material=M.Wood p.CanCollide=true p.CanQuery=false p.CanTouch=false
-	p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
-	p.CFrame=CF(o.x,y+.55,o.z)*A(0,o.yaw,0)
-	p.Parent=m
-	part(m,"Moss",V(o.len*.5,.3,1.2),CF(o.x,y+1.05,o.z)*A(0,o.yaw,0),C.moss,M.Grass,{decor=true,noShadow=true})
-end
-local function stoneCluster(f,o)
-	local y=ground(o.x,o.z)
-	local m=Instance.new("Model") m.Name="StoneArrangement" m.Parent=f
-	cyl(m,"Gravel",.2,7,CF(o.x,y+.1,o.z),C.stone,M.Sand,{decor=true,noShadow=true})
-	for i=1,o.n do
-		local a=i/o.n*6.283
-		local r=1.5+(i%2)*1.2
-		part(m,"Stone",V(1.4,1.8+(i%3)*.5,1.2),CF(o.x+math.cos(a)*r,y+.9,o.z+math.sin(a)*r)*A(.1,a,.15),C.stoneDark,M.Slate,{decor=true})
-	end
-end
-function B.sanctuaryZone(f,W)
-	local s=W.sanctuary
-	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
-	p.CanQuery=false p.CanTouch=false
-	Tags:AddTag(p,"OF_Sanctuary")
-	local sp=Instance.new("SpawnLocation")
-	sp.Name="ShrineSpawn" sp.Anchored=true sp.Neutral=true sp.Duration=0 sp.Size=V(8,.4,8)
-	sp.CFrame=CF(W.spawn.x,ground(W.spawn.x,W.spawn.z)+.2,W.spawn.z) sp.Material=M.Slate sp.Color=C.stoneDark sp.Transparency=0
-	sp.Parent=f
-end
-
--- Public: build everything. Idempotent via attribute. Returns stats table.
-function B.build(log)
-	log=log or function() end
-	if workspace:GetAttribute("OF_WorldBuilt") then return {skipped=true} end
-	workspace:SetAttribute("OF_WorldBuilt",true)
-	local t0=os.clock()
-	root=workspace:FindFirstChild("OF_World") or Instance.new("Folder") root.Name="OF_World" root.Parent=workspace
-	B.lighting()
-	local W=L.generate()
-	local errs=L.validate(W)
-	if #errs>0 then log("layout validation: "..table.concat(errs,"; ")) end
-	B.terrain()
-	log("terrain done "..("%.1fs"):format(os.clock()-t0))
-	local c={n=0}
-	local fStruct=folder("Structures") local fVeg=folder("Vegetation") local fLight=folder("Lanterns")
-	for _,o in W.torii do torii(fStruct,o) yield(1,4,c) end
-	shrine(fStruct,W.shrine,W.sanctuary) pagoda(fStruct,W.pagoda) arena(fStruct) bridge(fStruct) waterfall(fStruct)
-	for _,h in W.houses do house(fStruct,h) end
-	for _,p in W.pillars do pillar(fStruct,p) end
-	task.wait()
-	for _,o in W.lanterns do lantern(fLight,o) end
-	local n={n=0}
-	for _,o in W.bamboo do bamboo(fVeg,o,n) yield(1,60,c) end
-	for _,o in W.sakura do local sm=sakura(fVeg,o) if vegN%2==0 and sm then petals(sm:FindFirstChild("Canopy"),C.sakuraPale,3) end vegN+=1 yield(1,10,c) end
-	for _,r in W.rocks do
-		local y=ground(r.x,r.z)
-		part(fVeg,"Rock",V(r.s*1.6,r.s,r.s*1.3),CF(r.x,y+r.s*.35,r.z)*A(.1,r.yaw,.12),C.stone,M.Rock)
-	end
-	for _,o in W.paddies or {} do ricePaddy(fStruct,o) end
-	if W.pond then pond(fVeg,W.pond) end
-	for _,o in W.stairs or {} do stoneStairs(fStruct,o) end
-	if W.well then well(fStruct,W.well) end
-	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
-	for _,o in W.forest or {} do forestTree(fVeg,o) yield(1,40,c) end
-	for _,o in W.groundcover or {} do groundcover(fVeg,o) yield(1,60,c) end
-	for _,o in W.logs or {} do fallenLog(fVeg,o) end
-	for _,o in W.stoneClusters or {} do stoneCluster(fStruct,o) end
-	for _,o in W.props do prop(fStruct,o) end
-	-- realistic prop population (raycast-grounded, region-aware) after terrain + structures exist
-	local Props=require(script.Parent:WaitForChild("Props"))
-	local pctx={part=part,cyl=cyl,C=C,M=M,V=V,CF=CF,A=A,RGB=RGB,ground=ground,folder=folder,rng=L.rng(L.Seed+7)}
-	local propCount=Props.populate(W.propPlan or {},pctx)
-	for _,o in W.anomalies do anomaly(fStruct,o) end
-	B.sanctuaryZone(fStruct,W)
-	local fDummy=folder("Targets")
-	for _,d in W.dummies do dummy(fDummy,d) end
-	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,props=propCount,layoutErrors=#errs}
-	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
-	return stats
-end
--- Cleanup + regeneration support: tear down the generated world so B.build can run again.
-function B.reset()
-	local f=workspace:FindFirstChild("OF_World")
-	if f then f:Destroy() end
-	workspace.Terrain:Clear()
-	workspace:SetAttribute("OF_WorldBuilt",nil)
-	root=nil lit=0 emitters=0 vegN=0
-end
-return B
-
-end,
-["ServerStorage/World/Props"]=function(script,require)
--- ONE FRAME | Realistic prop library + intelligent population engine (server).
--- Pure construction: every prop is assembled from multiple proportioned parts with material
--- variation + weathering. Placement plan comes from Layout.planProps (headless-validated).
--- Props.populate(plan, ctx) raycasts terrain for ground, validates, and builds. No per-frame scripts.
-local Props={}
-local Lib={}
--- upvalues bound by populate() from the Builder context before any builder runs
-local part,cyl,C,M,V,CF,A,RGB
-local function woodTone(rng)
-	local t=rng.range(-.12,.12)
-	return Color3.new(math.clamp(.42+t,0,1),math.clamp(.30+t*.8,0,1),math.clamp(.20+t*.5,0,1))
-end
-local function moss(m,cf,size)
-	part(m,"Moss",size,cf*CF(0,size.Y*.5+.02,0),C.moss,M.Grass,{decor=true,noShadow=true})
-end
-local function plankBox(m,cf,w,h,d,col,rng)
-	-- crate body + individual planks + corner reinforcement
-	part(m,"Body",V(w,h,d),cf*CF(0,h*.5,0),col,M.WoodPlanks)
-	local n=math.max(2,math.floor(w/1.1))
-	for i=1,n do
-		local x=-w*.5+(i-.5)*w/n
-		part(m,"Plank",V(w/n*.82,h*.92,.12),cf*CF(x,h*.5,d*.5+.06),col,M.Wood,{decor=true})
-	end
-	for _,sx in {-1,1} do for _,sz in {-1,1} do
-		part(m,"Reinf",V(.22,h+.1,.22),cf*CF(sx*w*.5,h*.5,sz*d*.5),C.wood,M.Wood,{decor=true})
-	end end
-	part(m,"Lid",V(w+.2,.18,d+.2),cf*CF(0,h+.09,0),col,M.WoodPlanks,{decor=true})
-end
-local function wheel(m,cf,r,rng)
-	cyl(m,"Rim",.3,r*2,cf*A(0,0,math.pi/2),C.wood,M.Wood)
-	cyl(m,"Hub",.4,r*.5,cf*A(0,0,math.pi/2),C.woodDark or C.wood,M.Wood,{decor=true})
-	for i=1,6 do
-		local a=i/6*math.pi*2
-		part(m,"Spoke",V(.12,r*1.7,.12),cf*A(a,0,math.pi/2),C.wood,M.Wood,{decor=true})
-	end
-end
-
--- ===== VILLAGE =====
-function Lib.barrel(m,o,rng)
-	local s=o.scale
-	local col=woodTone(rng)
-	local h=2.6*s
-	cyl(m,"Body",h,1.7*s,CF(o.x,o.y+h*.5,o.z),col,M.WoodPlanks)
-	for _,yy in {.25,.75} do cyl(m,"Hoop",.18,1.78*s,CF(o.x,o.y+h*yy,o.z),C.metal or RGB(70,66,60),M.Metal,{decor=true}) end
-	cyl(m,"Lid",.15,1.6*s,CF(o.x,o.y+h+.05,o.z),col,M.WoodPlanks,{decor=true})
-	if o.variant==3 then moss(m,CF(o.x,o.y,o.z),V(1.2*s,.1,1.2*s)) end
-end
-function Lib.crate(m,o,rng)
-	local s=o.scale
-	plankBox(m,CF(o.x,o.y,o.z)*A(0,o.yaw,0),2.2*s,2.2*s,2.2*s,woodTone(rng),rng)
-end
-function Lib.basket(m,o,rng)
-	local s=o.scale
-	cyl(m,"Body",1.3*s,1.5*s,CF(o.x,o.y+.65*s,o.z),RGB(150,120,70),M.Fabric)
-	cyl(m,"Rim",.15,1.6*s,CF(o.x,o.y+1.3*s,o.z),RGB(120,92,50),M.Fabric,{decor=true})
-	part(m,"Handle",V(.12,.7*s,.12),CF(o.x,o.y+1.6*s,o.z),RGB(120,92,50),M.Wood,{decor=true})
-end
-function Lib.pot(m,o,rng)
-	local s=o.scale
-	local col=if o.variant==1 then RGB(120,80,60) elseif o.variant==2 then RGB(90,96,110) else RGB(150,140,120)
-	cyl(m,"Belly",1.6*s,1.8*s,CF(o.x,o.y+.8*s,o.z),col,M.Slate)
-	cyl(m,"Neck",.5*s,1.1*s,CF(o.x,o.y+1.7*s,o.z),col,M.Slate,{decor=true})
-	cyl(m,"Rim",.18,1.25*s,CF(o.x,o.y+2*s,o.z),col,M.Slate,{decor=true})
-end
-function Lib.bucket(m,o,rng)
-	local s=o.scale
-	cyl(m,"Body",1.3*s,1.3*s,CF(o.x,o.y+.65*s,o.z),woodTone(rng),M.WoodPlanks)
-	cyl(m,"Water",.1,1.15*s,CF(o.x,o.y+1.2*s,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
-	part(m,"Handle",V(.1,.8*s,.1),CF(o.x,o.y+1.6*s,o.z),C.metal or RGB(70,66,60),M.Metal,{decor=true})
-end
-function Lib.bench(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Seat",V(3.4*s,.3,1.1*s),cf*CF(0,1.1*s,0),woodTone(rng),M.WoodPlanks)
-	for _,sx in {-1,1} do part(m,"Leg",V(.3,1.1*s,.9*s),cf*CF(sx*1.4*s,.55*s,0),C.wood,M.Wood) end
-	part(m,"Back",V(3.4*s,.9*s,.2),cf*CF(0,1.7*s,-.5*s),woodTone(rng),M.WoodPlanks,{decor=true})
-end
-function Lib.table(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Top",V(2.6*s,.25,1.8*s),cf*CF(0,1.5*s,0),woodTone(rng),M.WoodPlanks)
-	for _,sx in {-1,1} do for _,sz in {-1,1} do part(m,"Leg",V(.25,1.5*s,.25),cf*CF(sx*1.1*s,.75*s,sz*.7*s),C.wood,M.Wood) end end
-end
-function Lib.cart(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	local col=woodTone(rng)
-	part(m,"Frame",V(4.2*s,.4,2*s),cf*CF(0,1.3*s,0),col,M.WoodPlanks)
-	part(m,"Cargo",V(3.6*s,1.1*s,1.8*s),cf*CF(-.2*s,2*s,0),col,M.Wood)
-	for _,sz in {-1,1} do part(m,"Side",V(3.6*s,.9*s,.15),cf*CF(-.2*s,2.4*s,sz*.9*s),col,M.Wood,{decor=true}) end
-	for _,sz in {-1,1} do wheel(m,cf*CF(1.2*s,.9*s,sz*1.05*s),.9*s,rng) end
-	cyl(m,"Axle",.2,2.3*s,cf*CF(1.2*s,.9*s,0)*A(math.pi/2,0,0),C.wood,M.Wood,{decor=true})
-	for _,sz in {-1,1} do part(m,"Handle",V(2.2*s,.18,.18),cf*CF(-2.8*s,1.5*s,sz*.7*s)*A(0,0,.2),col,M.Wood,{decor=true}) end
-	if o.variant==3 then part(m,"Tarp",V(3.4*s,.1,1.7*s),cf*CF(-.2*s,2.7*s,0),C.fabric or RGB(120,110,90),M.Fabric,{decor=true}) end
-end
-function Lib.stall(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Counter",V(4*s,1.6*s,2*s),cf*CF(0,.8*s,0),woodTone(rng),M.WoodPlanks)
-	for _,sx in {-1,1} do part(m,"Post",V(.3,4*s,.3),cf*CF(sx*1.9*s,2*s,-.9*s),C.wood,M.Wood) end
-	part(m,"Canopy",V(4.6*s,.2,3*s),cf*CF(0,4*s,-.3*s)*A(.18,0,0),C.verm or RGB(150,40,40),M.Fabric)
-	part(m,"Goods",V(3*s,.5,1.2*s),cf*CF(0,1.85*s,0),RGB(180,150,90),M.Fabric,{decor=true})
-end
-function Lib.hangLantern(m,o,rng)
-	local s=o.scale
-	part(m,"Post",V(.25,4.5*s,.25),CF(o.x,o.y+2.25*s,o.z),C.wood,M.Wood)
-	part(m,"Arm",V(1.4*s,.18,.18),CF(o.x+.6*s,o.y+4.4*s,o.z),C.wood,M.Wood,{decor=true})
-	local lp=part(m,"Lantern",V(.9*s,1.2*s,.9*s),CF(o.x+1.2*s,o.y+3.7*s,o.z),RGB(230,180,120),M.SmoothPlastic,{decor=true,noShadow=true})
-	lp.Material=Enum.Material.Neon lp.Transparency=.15
-end
-function Lib.awning(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	for _,sx in {-1,1} do part(m,"Post",V(.25,3.4*s,.25),cf*CF(sx*2*s,1.7*s,0),C.wood,M.Wood) end
-	part(m,"Cloth",V(4.4*s,.12,2.6*s),cf*CF(0,3.4*s,.6*s)*A(.22,0,0),C.fabric or RGB(140,120,90),M.Fabric)
-	part(m,"Valance",V(4.4*s,.5,.1),cf*CF(0,3.1*s,1.85*s),C.verm or RGB(150,40,40),M.Fabric,{decor=true})
-end
-function Lib.fence(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	local col=woodTone(rng)
-	for _,sx in {-1,1} do part(m,"Post",V(.3,2.2*s,.3),cf*CF(sx*2*s,1.1*s,0),col,M.Wood) end
-	for _,yy in {.8,1.6} do part(m,"Rail",V(4.2*s,.22,.18),cf*CF(0,yy*s,0),col,M.Wood,{decor=true}) end
-	if o.variant==3 then part(m,"Broken",V(1.6*s,.2,.18),cf*CF(1.2*s,1.1*s,0)*A(0,0,.5),col,M.Wood,{decor=true}) end
-end
-function Lib.firewood(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	for row=1,3 do for i=1,4-row do
-		cyl(m,"Log",.5*s,2.2*s,cf*CF((i-(4-row)*.5)*.55*s,(row-.5)*.5*s,0)*A(0,0,math.pi/2),woodTone(rng),M.Wood,{decor=true})
-	end end
-end
-function Lib.rope(m,o,rng)
-	local s=o.scale
-	cyl(m,"Coil",.5*s,1.4*s,CF(o.x,o.y+.25*s,o.z),RGB(160,140,90),M.Fabric)
-	cyl(m,"Coil2",.4*s,1*s,CF(o.x,o.y+.6*s,o.z),RGB(150,130,80),M.Fabric,{decor=true})
-end
-
--- ===== SHRINE / ARCHITECTURE =====
-function Lib.stoneLantern(m,o,rng)
-	local s=o.scale
-	local col=if o.variant==1 then C.stone else RGB(110,110,116)
-	part(m,"Base",V(1.8*s,.5*s,1.8*s),CF(o.x,o.y+.25*s,o.z),col,M.Slate)
-	cyl(m,"Pedestal",.7*s,1.1*s,CF(o.x,o.y+.85*s,o.z),col,M.Slate,{decor=true})
-	cyl(m,"Post",1.4*s,.5*s,CF(o.x,o.y+1.9*s,o.z),col,M.Slate)
-	part(m,"Housing",V(1.2*s,1*s,1.2*s),CF(o.x,o.y+3.1*s,o.z),col,M.Slate)
-	local fire=part(m,"Light",V(.8*s,.6*s,.8*s),CF(o.x,o.y+3.1*s,o.z),RGB(235,170,90),M.Neon,{decor=true,noShadow=true})
-	fire.Transparency=.2
-	part(m,"Roof",V(1.8*s,.4*s,1.8*s),CF(o.x,o.y+3.8*s,o.z),col,M.Slate,{decor=true})
-	part(m,"Cap",V(.6*s,.5*s,.6*s),CF(o.x,o.y+4.2*s,o.z),col,M.Slate,{decor=true})
-	if o.variant==3 then moss(m,CF(o.x,o.y+.5*s,o.z),V(1.4*s,.08,1.4*s)) end
-end
-function Lib.sign(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Post",V(.3,3*s,.3),cf*CF(0,1.5*s,0),C.wood,M.Wood)
-	part(m,"Board",V(2.2*s,1.2*s,.2),cf*CF(0,2.6*s,0),woodTone(rng),M.WoodPlanks)
-	part(m,"Frame",V(2.4*s,.18,.24),cf*CF(0,3.2*s,0),C.wood,M.Wood,{decor=true})
-end
-function Lib.offeringBox(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Box",V(3*s,1.6*s,2*s),cf*CF(0,.8*s,0),C.wood,M.WoodPlanks)
-	for i=1,5 do part(m,"Slat",V(.18,.3*s,2*s),cf*CF(-1.2*s+i*.6*s,1.7*s,0),C.woodDark or C.wood,M.Wood,{decor=true}) end
-	part(m,"Trim",V(3.2*s,.3,2.2*s),cf*CF(0,1.65*s,0),C.verm or RGB(150,40,40),M.Wood,{decor=true})
-end
-function Lib.statue(m,o,rng)
-	local s=o.scale
-	local col=C.stoneDark or RGB(90,90,96)
-	part(m,"Plinth",V(1.8*s,.8*s,1.8*s),CF(o.x,o.y+.4*s,o.z),col,M.Slate)
-	part(m,"Body",V(1.2*s,2.2*s,1*s),CF(o.x,o.y+1.9*s,o.z),col,M.Slate)
-	part(m,"Head",V(.9*s,.9*s,.9*s),CF(o.x,o.y+3.3*s,o.z),col,M.Slate,{shape=Enum.PartType.Ball})
-	if o.variant==2 then part(m,"Ears",V(1.3*s,.4*s,.5*s),CF(o.x,o.y+3.8*s,o.z),col,M.Slate,{decor=true}) end
-	moss(m,CF(o.x,o.y+.8*s,o.z),V(1.4*s,.08,1.4*s))
-end
-function Lib.prayerRack(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	for _,sx in {-1,1} do part(m,"Post",V(.25,3*s,.25),cf*CF(sx*1.6*s,1.5*s,0),C.wood,M.Wood) end
-	part(m,"Beam",V(3.6*s,.2,.2),cf*CF(0,2.9*s,0),C.wood,M.Wood)
-	for i=1,5 do
-		part(m,"Plaque",V(.5*s,.7*s,.08),cf*CF(-1.2*s+i*.6*s,2.3*s,0),woodTone(rng),M.WoodPlanks,{decor=true,tag="OF_Sway"})
-	end
-end
-
--- ===== FOREST =====
-function Lib.fallenTree(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y+.6*s,o.z)*A(0,o.yaw,math.pi/2)
-	cyl(m,"Trunk",9*s,1.3*s,cf,woodTone(rng),M.Wood)
-	part(m,"Moss",V(4*s,.25,1.2*s),CF(o.x,o.y+1.2*s,o.z)*A(0,o.yaw,0),C.moss,M.Grass,{decor=true,noShadow=true})
-	for _,e in {-1,1} do cyl(m,"Root",.4,1.5*s,CF(o.x+math.cos(o.yaw)*e*4.5*s,o.y+.5*s,o.z-math.sin(o.yaw)*e*4.5*s)*A(0,o.yaw,math.pi/2),C.wood,M.Wood,{decor=true}) end
-end
-function Lib.branch(m,o,rng)
-	local s=o.scale
-	cyl(m,"Branch",.22,3*s,CF(o.x,o.y+.15,o.z)*A(0,o.yaw,math.pi/2),woodTone(rng),M.Wood,{decor=true})
-	part(m,"Twig",V(.1,.1,1.2*s),CF(o.x+.6*s,o.y+.2,o.z)*A(0,o.yaw+.6,0),C.wood,M.Wood,{decor=true})
-end
-function Lib.stump(m,o,rng)
-	local s=o.scale
-	cyl(m,"Stump",1.2*s,1.6*s,CF(o.x,o.y+.6*s,o.z),woodTone(rng),M.Wood)
-	cyl(m,"Rings",.1,1.5*s,CF(o.x,o.y+1.2*s,o.z),RGB(120,92,60),M.Wood,{decor=true})
-	if o.variant==2 then part(m,"Mushroom",V(.4,.3,.4),CF(o.x+.7*s,o.y+.9*s,o.z),RGB(200,180,150),M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball}) end
-end
-function Lib.mushroom(m,o,rng)
-	local s=o.scale
-	for i=1,3 do
-		local dx,dz=(i-2)*.4*s,(i%2)*.3*s
-		cyl(m,"Stem",.5*s,.22*s,CF(o.x+dx,o.y+.25*s,o.z+dz),RGB(225,220,205),M.SmoothPlastic,{decor=true})
-		part(m,"Cap",V(.6*s,.3*s,.6*s),CF(o.x+dx,o.y+.55*s,o.z+dz),if o.variant==1 then RGB(190,60,50) else RGB(200,170,120),M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball})
-	end
-end
-function Lib.flower(m,o,rng)
-	local s=o.scale
-	local col=if o.variant==1 then RGB(230,120,170) elseif o.variant==2 then RGB(240,210,90) else RGB(180,140,230)
-	for i=1,4 do
-		local a=i/4*6.283
-		part(m,"Stem",V(.08,.8*s,.08),CF(o.x+math.cos(a)*.3*s,o.y+.4*s,o.z+math.sin(a)*.3*s),C.leaf,M.Grass,{decor=true,noShadow=true})
-		part(m,"Bloom",V(.3*s,.2*s,.3*s),CF(o.x+math.cos(a)*.3*s,o.y+.85*s,o.z+math.sin(a)*.3*s),col,M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball,noShadow=true})
-	end
-end
-function Lib.fern(m,o,rng)
-	local s=o.scale
-	for i=1,5 do
-		local a=i/5*6.283
-		part(m,"Frond",V(1.6*s,.12,.4*s),CF(o.x+math.cos(a)*.5*s,o.y+.4*s,o.z+math.sin(a)*.5*s)*A(0,a,.4),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,tag="OF_Sway"})
-	end
-end
-function Lib.grass(m,o,rng)
-	local s=o.scale
-	for i=1,5 do
-		local a=i/5*6.283
-		part(m,"Blade",V(.1,1.3*s,.3*s),CF(o.x+math.cos(a)*.25*s,o.y+.6*s,o.z+math.sin(a)*.25*s)*A(.15,a,0),C.leaf,M.Grass,{decor=true,noShadow=true,tag="OF_Sway"})
-	end
-end
-function Lib.bush(m,o,rng)
-	local s=o.scale
-	part(m,"Bush",V(2.2*s,1.5*s,2.2*s),CF(o.x,o.y+.7*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-	if o.variant==2 then part(m,"Berries",V(.3,.3,.3),CF(o.x+.6*s,o.y+1.2*s,o.z+.4*s),RGB(190,50,60),M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball}) end
-end
-function Lib.root(m,o,rng)
-	local s=o.scale
-	for i=1,3 do
-		local a=o.yaw+i*.7
-		part(m,"Root",V(2*s,.3,.4),CF(o.x+math.cos(a)*.8*s,o.y+.15,o.z+math.sin(a)*.8*s)*A(0,a,.1),woodTone(rng),M.Wood,{decor=true})
-	end
-end
-function Lib.stones(m,o,rng)
-	local s=o.scale
-	for i=1,4 do
-		local a=i/4*6.283+o.yaw
-		part(m,"Stone",V(1*s,.7*s,.9*s),CF(o.x+math.cos(a)*.7*s,o.y+.3*s,o.z+math.sin(a)*.7*s)*A(.1,a,.1),C.stone,M.Rock,{decor=true})
-	end
-end
-function Lib.leaves(m,o,rng)
-	local s=o.scale
-	part(m,"LeafLitter",V(2.4*s,.1,2.4*s),CF(o.x,o.y+.05,o.z),if o.variant==1 then C.maple else C.leaf,M.Grass,{decor=true,noShadow=true,transparency=.15})
-end
-function Lib.bambooCluster(m,o,rng)
-	local s=o.scale
-	for i=1,4 do
-		local dx,dz=(i%2)*.6*s-.3*s,math.floor(i/2)*.6*s-.3*s
-		cyl(m,"Stalk",7*s,.35*s,CF(o.x+dx,o.y+3.5*s,o.z+dz)*A(.03,0,.04),C.bamboo or RGB(96,128,66),M.Grass,{decor=true,tag="OF_Sway"})
-		part(m,"Leaves",V(1.4*s,.8*s,1.4*s),CF(o.x+dx,o.y+7*s,o.z+dz),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
-	end
-end
-
--- ===== ROAD =====
-function Lib.stoneMarker(m,o,rng)
-	local s=o.scale
-	part(m,"Marker",V(.8*s,2*s,.6*s),CF(o.x,o.y+1*s,o.z)*A(0,o.yaw,.03),C.stone,M.Slate)
-	part(m,"Cap",V(1*s,.3,.8*s),CF(o.x,o.y+2.1*s,o.z),C.stoneDark or C.stone,M.Slate,{decor=true})
-	moss(m,CF(o.x,o.y,o.z),V(.7*s,.06,.6*s))
-end
-function Lib.signpost(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Post",V(.3,3.4*s,.3),cf*CF(0,1.7*s,0),C.wood,M.Wood)
-	part(m,"Arm1",V(2*s,.5,.18),cf*CF(.7*s,3*s,0),woodTone(rng),M.WoodPlanks)
-	part(m,"Arm2",V(1.6*s,.45,.18),cf*CF(-.5*s,2.4*s,0)*A(0,.4,0),woodTone(rng),M.WoodPlanks,{decor=true})
-end
-function Lib.roadsideShrine(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Base",V(2*s,.6*s,1.6*s),cf*CF(0,.3*s,0),C.stone,M.Slate)
-	part(m,"Box",V(1.4*s,1.6*s,1.2*s),cf*CF(0,1.4*s,0),C.wood,M.WoodPlanks)
-	part(m,"Roof",V(2.2*s,.3,1.8*s),cf*CF(0,2.4*s,0),C.roof,M.Slate,{decor=true})
-	part(m,"RoofUp",V(1.6*s,.25,1.3*s),cf*CF(0,2.65*s,0),C.stoneDark or C.stone,M.Slate,{decor=true})
-end
-function Lib.brokenCart(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,.12)
-	part(m,"Frame",V(3.6*s,.35,1.8*s),cf*CF(0,.8*s,0),woodTone(rng),M.WoodPlanks)
-	part(m,"Side",V(3*s,.7*s,.15),cf*CF(0,1.2*s,.8*s),woodTone(rng),M.Wood,{decor=true})
-	wheel(m,cf*CF(1*s,.7*s,1*s),.8*s,rng)
-	part(m,"BrokenWheel",V(.2,1.4*s,.2),cf*CF(-1.2*s,.5*s,-1*s)*A(0,0,.8),C.wood,M.Wood,{decor=true})
-	part(m,"Spill",V(1.6*s,.4,1.2*s),cf*CF(-2.4*s,.2*s,0),RGB(150,130,90),M.Ground,{decor=true})
-end
-function Lib.brokenFence(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Post",V(.3,1.8*s,.3),cf*CF(-1.5*s,.9*s,0),woodTone(rng),M.Wood)
-	part(m,"PostLean",V(.3,1.6*s,.3),cf*CF(1.5*s,.7*s,0)*A(0,0,.4),woodTone(rng),M.Wood,{decor=true})
-	part(m,"Rail",V(2.4*s,.2,.16),cf*CF(0,1.2*s,0)*A(0,0,.25),woodTone(rng),M.Wood,{decor=true})
-	part(m,"Fallen",V(2*s,.2,.16),cf*CF(.4*s,.15,.6*s)*A(0,.5,0),woodTone(rng),M.Wood,{decor=true})
-end
-function Lib.restArea(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Bench",V(3*s,.3,1*s),cf*CF(0,1*s,0),woodTone(rng),M.WoodPlanks)
-	for _,sx in {-1,1} do part(m,"Leg",V(.3,1*s,.8*s),cf*CF(sx*1.2*s,.5*s,0),C.wood,M.Wood) end
-	part(m,"Roof",V(3.6*s,.2,2.4*s),cf*CF(0,3.2*s,0),C.roof,M.Slate,{decor=true})
-	for _,sx in {-1,1} do part(m,"Post",V(.25,3.2*s,.25),cf*CF(sx*1.6*s,1.6*s,-.9*s),C.wood,M.Wood) end
-end
-
--- ===== RIVER =====
-function Lib.bankStone(m,o,rng)
-	local s=o.scale
-	part(m,"Stone",V(2*s,1.2*s,1.6*s),CF(o.x,o.y+.5*s,o.z)*A(.1,o.yaw,.12),C.stone,M.Rock)
-	if o.variant==2 then moss(m,CF(o.x,o.y+1.1*s,o.z),V(1.4*s,.08,1.2*s)) end
-end
-function Lib.reeds(m,o,rng)
-	local s=o.scale
-	for i=1,6 do
-		local a=i/6*6.283
-		part(m,"Reed",V(.08,2*s,.15),CF(o.x+math.cos(a)*.4*s,o.y+1*s,o.z+math.sin(a)*.4*s)*A(.1,a,0),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,tag="OF_Sway"})
-	end
-end
-function Lib.dock(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Deck",V(5*s,.3,2.4*s),cf*CF(0,.6*s,0),woodTone(rng),M.WoodPlanks)
-	for _,sx in {-1,1} do for _,sz in {-1,1} do
-		cyl(m,"Pile",1.6*s,.4,cf*CF(sx*2.2*s,-.2*s,sz*1*s),C.wood,M.Wood,{decor=true})
-	end end
-	part(m,"Post",V(.3,1.6*s,.3),cf*CF(2.3*s,1.4*s,1*s),C.wood,M.Wood,{decor=true})
-end
-
--- ===== STORYTELLING =====
-function Lib.campfire(m,o,rng)
-	local s=o.scale
-	for i=1,6 do
-		local a=i/6*6.283
-		part(m,"RingStone",V(.6,.5,.5),CF(o.x+math.cos(a)*1.1*s,o.y+.25,o.z+math.sin(a)*1.1*s)*A(0,a,0),C.stone,M.Rock,{decor=true})
-	end
-	for i=1,3 do
-		local a=i/3*6.283
-		cyl(m,"Log",.3,1.8*s,CF(o.x,o.y+.3,o.z)*A(0,a,math.pi/2-.3),woodTone(rng),M.Wood,{decor=true})
-	end
-	local ember=part(m,"Ember",V(.8,.3,.8),CF(o.x,o.y+.35,o.z),RGB(220,110,50),M.Neon,{decor=true,noShadow=true})
-	ember.Transparency=.3
-end
-function Lib.supplies(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	plankBox(m,cf*CF(0,0,0),1.8*s,1.8*s,1.8*s,woodTone(rng),rng)
-	cyl(m,"Sack",1.2*s,1.2*s,cf*CF(1.6*s,.6*s,.4*s),RGB(150,135,95),M.Fabric,{decor=true})
-	part(m,"Crate2",V(1.3*s,1.3*s,1.3*s),cf*CF(-1.4*s,.65*s,-.3*s)*A(0,.4,0),woodTone(rng),M.WoodPlanks,{decor=true})
-end
-function Lib.tools(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Handle",V(.15,2.4*s,.15),cf*CF(0,1.2*s,0)*A(0,0,.3),C.wood,M.Wood,{decor=true})
-	part(m,"Head",V(.7*s,.4,.3),cf*CF(.6*s,2.2*s,0),C.metal or RGB(80,78,74),M.Metal,{decor=true})
-	part(m,"Bucket",V(1*s,1*s,1*s),cf*CF(1.2*s,.5*s,.6*s),woodTone(rng),M.WoodPlanks,{decor=true})
-end
-function Lib.belongings(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
-	part(m,"Pack",V(1.2*s,.9*s,.8*s),cf*CF(0,.45*s,0),RGB(120,100,70),M.Fabric)
-	part(m,"Bottle",V(.3,.7*s,.3),cf*CF(.9*s,.35*s,.3*s),RGB(90,110,90),M.SmoothPlastic,{decor=true})
-	part(m,"Cloth",V(1.4*s,.08,1*s),cf*CF(-.8*s,.05,.4*s)*A(0,.5,0),C.fabric or RGB(130,110,90),M.Fabric,{decor=true})
-end
-function Lib.ruinedDecor(m,o,rng)
-	local s=o.scale
-	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,.2)
-	part(m,"BrokenColumn",V(1*s,2.2*s,1*s),cf*CF(0,1.1*s,0),C.stoneDark or C.stone,M.Slate)
-	part(m,"Rubble",V(1.4*s,.6,1.2*s),cf*CF(1.2*s,.3,.4*s)*A(0,.6,.1),C.stone,M.Rock,{decor=true})
-	part(m,"FallenCap",V(1.2*s,.4,1.2*s),cf*CF(-1*s,.2,-.5*s)*A(0,.3,.3),C.stone,M.Slate,{decor=true})
-	moss(m,CF(o.x,o.y+2.2*s,o.z),V(.8*s,.06,.8*s))
-end
-
--- ===== population engine =====
-local rayParams
-function Props.populate(plan,ctx)
-	part,cyl,C,M,V,CF,A,RGB=ctx.part,ctx.cyl,ctx.C,ctx.M,ctx.V,ctx.CF,ctx.A,ctx.RGB
-	local rng=ctx.rng
-	local folder=ctx.folder("Props")
-	rayParams=RaycastParams.new()
-	rayParams.FilterType=Enum.RaycastFilterType.Include
-	rayParams.FilterDescendantsInstances={workspace.Terrain}
-	rayParams.RespectCanCollide=false
-	local built=0
-	local c={n=0}
-	for _,o in plan do
-		local builder=Lib[o.kind]
-		if not builder then continue end
-		-- raycast straight down onto terrain only (props never stack on props/structures)
-		local origin=V(o.x,ctx.ground(o.x,o.z)+60,o.z)
-		local hit=workspace:Raycast(origin,V(0,-260,0),rayParams)
-		o.y=if hit then hit.Position.Y else ctx.ground(o.x,o.z)
-		o.normal=if hit then hit.Normal else V(0,1,0)
-		local m=Instance.new("Model") m.Name="Prop_"..o.kind
-		local ok,err=pcall(builder,m,o,rng)
-		if ok then m.Parent=folder built+=1 else m:Destroy() warn("[Props] "..o.kind..": "..tostring(err)) end
-		c.n+=1 if c.n%40==0 then task.wait() end
-	end
-	return built
-end
-function Props.clear()
-	local f=workspace:FindFirstChild("OF_World")
-	local p=f and f:FindFirstChild("Props")
-	if p then p:Destroy() end
-end
-Props.Library=Lib
-return Props
-
-end,
 ["ReplicatedStorage/OneFrame/Camera"]=function(script,require)
 local D=require(script.Parent.Dynamics)
 local Camera={}
@@ -2214,11 +97,12 @@ function Camera:render(a,dt)
 	self.flash*=math.exp(-dt*28)
 	self.finish*=math.exp(-dt*12)
 	self.cc.Contrast=self.flash+self.finish*.25 self.cc.Brightness=self.flash*.52
-	if not a or not cam or cam.CameraType==Enum.CameraType.Scriptable then return end
+	if not a or not cam then return end
 	if self.cc.Parent~=cam then self.cc.Parent=cam end
 	local offset=D.drive(self.shake,Vector3.zero,32,.68,dt)
 	local speed=math.clamp((a.speed-15)/18,0,1)
-	local goal=(speed*3.15+a.dash*1.65-self.finish*6)*(self.c.ShakeReduced and .15 or 1)
+	local flight=if a.sim and a.sim.flightPhase>0 then math.clamp(a.speed/40,0,1)*4.5 else 0
+	local goal=(speed*3.15+a.dash*1.65+flight-self.finish*6)*(self.c.ShakeReduced and .15 or 1)
 	local zoom=D.drive(self.fov,goal,13,1,dt)
 	self.cam=cam
 	self.before=cam.CFrame self.beforeFov=cam.FieldOfView
@@ -2938,6 +822,7 @@ return {
 		Chains = {}, Rows = 6, Columns = 5, Length = 3.28, Width = 2.32,
 		Gravity = 1, Stiffness = 12, Damping = .66, MaxLift = 1.59, MaxSide = .68,
 	},
+	World = {TerrainFine=true, FineRadius=122, PropScale=1, Weather=true, Fireflies=true, Scars=true},
 	Settings = {
 		Effects=true, Stiffness=19, Damping=.86, Lean=1, Speed=1, Curve=1, Inertia=1, Wind=5,
 		WindAngle=125, Width=1, Lifetime=.155, Particles=1, Impulse=1, Blend=1, Quality=1,
@@ -3601,6 +1486,8 @@ local function new(kind,folder)
 		o.hi.DepthMode=Enum.HighlightDepthMode.Occluded
 		o.hi.Enabled=false
 		p.Shape=Enum.PartType.Ball
+	elseif kind=="scar" then
+		p.Material=Enum.Material.Slate
 	elseif kind=="ghost" then
 		local mesh=Instance.new("BlockMesh",p) mesh.Scale=V(.97,.98,.97)
 	end
@@ -3608,7 +1495,7 @@ local function new(kind,folder)
 end
 function FX.new(folder,settings)
 	local self=setmetatable({folder=folder,c=settings,live={},pool={},tokens=C.ParticleRate,quality=1,frame=.016,used=0,total=0,peak=0,dropped=0},FX)
-	for k,count in {beam=12,dust=5,ring=3,flash=3,spark=25,ghost=12,debris=6} do
+	for k,count in {beam=12,dust=5,ring=3,flash=3,spark=25,ghost=12,debris=6,scar=6} do
 		self.pool[k]={}
 		for i=1,count do table.insert(self.pool[k],new(k,folder)) self.total+=1 end
 	end
@@ -3625,7 +1512,7 @@ function FX:take(kind,pos,life,color)
 	if not o and self.total<C.MaxEffects then o=new(kind,self.folder) self.total+=1 end
 	if not o then self.dropped+=1 return end
 	o.life=life o.age=0 o.at=pos o.p.Color=color o.p.CFrame=CF(pos)
-	if kind~="beam" and kind~="ring" and kind~="dust" then o.p.Material=Enum.Material.Neon end
+	if kind~="beam" and kind~="ring" and kind~="dust" and kind~="scar" then o.p.Material=Enum.Material.Neon end
 	o.p.Transparency=1 o.v=Vector3.zero
 	table.insert(self.live,o)
 	self.peak=math.max(self.peak,#self.live)
@@ -3670,6 +1557,15 @@ function FX:ring(at,n,radius,color,life)
 		beam.Color=ColorSequence.new(color)
 		beam.Enabled=true
 	end
+end
+function FX:scar(at,n,radius,color)
+	local o=self:take("scar",at,6,color)
+	if not o then return end
+	o.p.CFrame=CF(at+n*.04)*basis(n)
+	o.p.Size=V(radius*2,.08,radius*2)
+	o.p.Color=color
+	o.p.Transparency=.4
+	o.radius=radius
 end
 function FX:foot(hit,velocity,power)
 	if not hit or power<.11 or self.tokens<1 then return end
@@ -3795,7 +1691,12 @@ function FX:update(dt)
 			p.Transparency=if self.c.FlashReduced then .8 else x
 			o.light.Brightness=2.4*(1-x)
 			o.hi.FillTransparency=.56+.44*x o.hi.OutlineTransparency=x
-		elseif kind=="ghost" then p.Transparency=.58+x*.42 end
+		elseif kind=="ghost" then p.Transparency=.58+x*.42
+		elseif kind=="scar" then
+			p.Transparency=.4+x*.6
+			local r=o.radius*(1+x*.12)
+			p.Size=V(r*2,.08,r*2)
+		end
 	end
 end
 return FX
@@ -4187,7 +2088,7 @@ function L.init(a)
 	a.vel=Z a.acc=Z a.phase=0 a.groundN=Y a.com=r.root.Position a.distance=100
 	a.legFwd={RF=T.LegFwd,LF=T.LegFwd}
 	a.armFwd={R=0,L=0}
-	a.free=0 a.carry=1 a.bob=0 a.reach=0 a.slack=0
+	a.free=0 a.carry=1 a.bob=0 a.reach=0 a.slack=0 a.flightW=0
 	a.speed=0 a.sprint=0 a.walk=0 a.dash=0 a.land=0 a.air=0 a.brake=0 a.angular=0 a.turn=0
 	a.floor=true a.mode="Idle" a.stepCount=0 a.corrected=0 a.clock=0
 	a.tilt=D.spring(0) a.sink=D.spring(0) a.brace=D.spring(0)
@@ -4294,6 +2195,12 @@ local function place(a,k,f,root,b,dt,loc,velocity,reset)
 			height=(.13+.24*(sign<0 and 1 or 0))*dash
 			pitch=sign<0 and -.48*dash or .1*dash
 			f.phase="Travel"
+		elseif a.flightW>.5 and a.sim and a.sim.flightPhase>0 then
+			local sr=math.clamp(a.speed/26,0,1)
+			target=rest+root.LookVector*(-.55-.35*sr)*s+Y*(.3+.18*math.sin(a.clock*3+side))*s
+			height=.3+.25*sr
+			pitch=-.5-.3*sr
+			f.phase="Flight"
 		else
 			local rise=clamp((a.vel.Y+25)/54,0,1)
 			local leadFoot=side==-1
@@ -4421,6 +2328,8 @@ function L.update(a,dt,stamp)
 	a.land=if sim then sim.land else 0
 	local air=D.drive(a.brace,if floor then 0 else 1,33,1,dt)
 	a.air=air
+	local flightW=D.drive(a.flightW,if sim and sim.flightPhase>0 then 1 else 0,9,1,dt)
+	a.flightW=flightW
 	local dash=if sim and sim.stepLeft>0 then 1 elseif sim and sim.cool>.1 and a.dash>.055 then D.ease((speed-1)/27) else 0
 	a.dash+= (dash-a.dash)*D.alpha(dash>0 and 55 or 29,dt)
 	local brake=if a.speed-speed>1 and a.speed>7 and floor then clamp((a.speed-speed)/dt/110,0,1) else 0
@@ -4428,7 +2337,7 @@ function L.update(a,dt,stamp)
 	a.speed=speed
 	local settings=a.settings
 	local run=D.ease((speed-T.Walk)/math.max(1,T.Sprint-T.Walk))*(1-a.dash)
-	local gait=D.ease(speed/5)*(1-air)*(1-a.dash)
+	local gait=D.ease(speed/5)*(1-air)*(1-a.dash)*(1-flightW)
 	a.walk+=(gait-a.walk)*D.alpha(22*settings.Blend,dt)
 	a.sprint+=(run-a.sprint)*D.alpha(10*settings.Blend,dt)
 	a.stride=1.47+T.WalkStride*math.min(speed,10)+T.SprintStride*run
@@ -4476,7 +2385,7 @@ function L.update(a,dt,stamp)
 	-- Arms pump freely only with the sword put away and no action playing.
 	local free=if a.state.stow==1 and a.state.move==nil then 1 else 0
 	a.free+=(free-a.free)*D.alpha(12,dt)
-	local dy=-.94-.05*a.walk-.054*a.sprint+a.bob-compression+.17*air
+	local dy=-.94-.05*a.walk-.054*a.sprint+a.bob-compression+.17*air+.12*flightW
 	local breath=(.018*sin(a.clock*1.65)+.006*sin(a.clock*1.12))*(1-a.walk)*(1-air)
 	local x=.085*(1-a.walk)+mix(T.Sway,T.SwayRun,a.sprint)*anchor+.105*dashSide.X*a.dash
 	local change=action.pelvis+V(x,dy,-.047+.07*a.brake-.13*force)
@@ -4497,8 +2406,10 @@ function L.update(a,dt,stamp)
 	local front=clamp(-loc.Z,-.5,1)
 	local lean=(-.22*a.sprint)*front-mix(T.Nod,T.NodRun,a.sprint)*impact-.16*air-.27*a.dash+.12*a.brake
 	lean+=clamp(acc.Z*.0014,-.12,.12)-.16*a.land
+	lean+=flightW*(-.12+(if sim then sim.flightPitch else 0)*.6)
 	local pitch=D.drive(a.tilt,lean*settings.Lean,settings.Stiffness*1.55,1,dt)
 	local bank=clamp(-a.turn*.014*a.walk-.105*loc.X*a.walk-mix(T.Bank,T.BankRun,a.sprint)*anchor-.28*dashSide.X*a.dash,-.32,.32)
+	bank=clamp(bank+(if sim then sim.flightBank else 0)*flightW,-.6,.6)
 	local twist=.16*wind
 	local chestR=hipsR*A(pitch-.038*(1-a.walk)+.04*impulse.Z,twist*swagger+T.ChestYaw*mix(1,T.YawRun,a.sprint)*stride*swagger-.14*(1-a.walk),bank)*angles(action.spine)
 	local chest=CF(hip+(hipsR.UpVector*.39+chestR.UpVector*(.48+breath))*s)*chestR
@@ -4522,6 +2433,7 @@ function L.update(a,dt,stamp)
 	left+=V(-.14*force,.39*force,-.18*force)
 	left=left:Lerp(action.offhand,action.weight)
 	if sim then left+=sim.arms[2] end
+	left+=V(-.25,.3,.5)*flightW*(1-force)
 	local right=root*(action.hand*s)
 	local blade=root.Rotation*action.blade
 	if sim and not preview then
@@ -5059,9 +2971,9 @@ function Pilot:_changed(input, processed)
 		end
 		self.previousPointer = input.Position
 		self.yaw = wrapAngle(self.yaw - delta.X * OrbitSensitivity)
-		self.pitch = math.clamp(self.pitch - delta.Y * OrbitSensitivity, math.rad(-66), math.rad(60))
+		self.pitch = math.clamp(self.pitch - delta.Y * OrbitSensitivity, math.rad(if self.fly then -82 else -66), math.rad(if self.fly then 78 else 60))
 	elseif input.UserInputType == Enum.UserInputType.MouseWheel then
-		self.zoom = math.clamp(self.zoom - input.Position.Z * 1.1, 4, 19)
+		self.zoom = math.clamp(self.zoom - input.Position.Z * 1.1, 4, if self.fly then 26 else 19)
 	end
 end
 
@@ -6415,967 +4327,6 @@ return table.freeze({
 })
 
 end,
-["ReplicatedStorage/OneFrame/VFX/CombatFX"]=function(script,require)
--- ONE FRAME | Combat/locomotion effect library. Every function is stateless apart from the shared
--- Pool/FX, takes world-space inputs, and returns immediately. All colours come from Palette.
-local Pal=require(script.Parent.Palette)
-local Profiles=require(script.Parent.SlashProfiles)
-local CombatFX={}
-CombatFX.__index=CombatFX
-local V=Vector3.new
-local rand=Random.new(1337)
-local function rnd(a,b) return rand:NextNumber(a or 0,b or 1) end
-local function scaled(counts,q)
-	local o={}
-	for k,v in counts do o[k]=math.floor(v*q+.5) end
-	return o
-end
-
-function CombatFX.new(pool,fx,settings)
-	return setmetatable({pool=pool,fx=fx,s=settings,q=1},CombatFX)
-end
-function CombatFX:setQuality(q) self.q=q end
-
--- Radial dark-energy burst with an optional ring on the surface.
-function CombatFX:impact(pos,normal,spec,owner)
-	local q=self.q
-	self.pool:burst(pos,normal,scaled({spark=spec.shards or 8,shard=(spec.shards or 8)*.5,wisp=(spec.dark or 4),smoke=(spec.dark or 4)*.7,mote=(spec.dark or 4)*.5},q),spec.flash or 1,spec.color,owner)
-	if spec.ring and q>.3 then self.fx:ring(pos,normal,spec.ring,spec.color or Pal.Crimson,.32)
-	if spec.ring>2 and q>.45 then self.fx:ring(pos,normal,spec.ring*.72,Pal.Black,.44) end end
-end
-
--- Weapon-on-flesh. `power` ~0.6..1.5 from server.
-function CombatFX:hit(pos,normal,power,heavy,owner)
-	local k=math.clamp(power or 1,.5,1.6)*(heavy and 1.35 or 1)
-	self:impact(pos,normal,{flash=.9*k,ring=1.2+1.6*k,shards=math.floor(8*k),dark=math.floor(5*k),color=Pal.CrimsonBright},owner)
-	-- a hard, short line along the strike direction reads as the "impact frame"
-	self.fx:line(pos-normal*.4,pos+normal*(1.6+k*1.6),Pal.Pale,.22+.1*k,.09,Vector3.zero)
-end
-function CombatFX:block(pos,normal,owner)
-	self:impact(pos,normal,{flash=.7,ring=1.6,shards=10,dark=2,color=Pal.Gold},owner)
-end
-function CombatFX:parry(pos,normal,owner)
-	-- perfect parry: white flash, gold ring, crisp radial lines. Distinct from block.
-	self:impact(pos,normal,{flash=1.6,ring=3.4,shards=20,dark=3,color=Pal.Pale},owner)
-	for i=1,6 do
-		local d=(normal+V(rnd(-1,1),rnd(-.2,1),rnd(-1,1))).Unit
-		self.fx:line(pos+d*.3,pos+d*(2.2+rnd()*1.6),i%2==0 and Pal.Gold or Pal.Pale,.09,.14,Vector3.zero)
-	end
-end
-function CombatFX:guardBreak(pos,normal,owner)
-	self:impact(pos,normal,{flash=1.4,ring=4.2,shards=24,dark=14,color=Pal.Crimson},owner)
-	self.fx:ring(pos,Vector3.yAxis,3.2,Pal.Violet,.4)
-end
-function CombatFX:death(pos,owner)
-	-- dissolving residue: upward violet motes, black smoke, one slow ring on the floor
-	self.pool:burst(pos,Vector3.yAxis,scaled({wisp=26,mote=30,smoke=22,spark=10},self.q),.6,Pal.Violet,owner)
-	self.fx:ring(pos-V(0,2.6,0),Vector3.yAxis,6,Pal.Void,.9)
-end
-function CombatFX:respawn(pos,owner)
-	self.pool:burst(pos,Vector3.yAxis,scaled({mote=28,wisp=14,spark=8},self.q),.8,Pal.VioletBright,owner)
-	self.fx:ring(pos-V(0,2.6,0),Vector3.yAxis,4.5,Pal.Pale,.6)
-end
--- Ground impact for slams: expanding ring, radial crack lines, dust, debris. Heavy is bigger, darker.
-function CombatFX:ground(pos,normal,heavy,owner)
-	local g=if heavy then Profiles.Ground.Heavy else Profiles.Ground.Light
-	local q=self.q
-	self.pool:burst(pos,normal,scaled({smoke=g.dust,shard=g.debris,wisp=g.dark,spark=g.debris},q),if heavy then 1.2 else .7,Pal.Crimson,owner)
-	self.fx:ring(pos+normal*.08,normal,g.radius,if heavy then Pal.CrimsonBright else Pal.Violet,if heavy then .45 else .3)
-	if q>.35 then
-		local tangent=normal:Cross(Vector3.xAxis)
-		if tangent.Magnitude<.1 then tangent=normal:Cross(Vector3.zAxis) end
-		tangent=tangent.Unit
-		local n=math.max(3,math.floor(g.cracks*q))
-		for i=1,n do
-			local ang=(i/n)*6.2832+rnd(-.2,.2)
-			local d=(CFrame.fromAxisAngle(normal,ang)*tangent)
-			self.fx:line(pos+d*.5+normal*.06,pos+d*g.radius*rnd(.7,1.1)+normal*.06,Pal.Black,.18+rnd()*.12,if heavy then 1.05 else .65,Vector3.zero)
-			if heavy and i%2==0 then self.fx:line(pos+d*.4+normal*.08,pos+d*g.radius*.62+normal*.08,Pal.Crimson,.06,.55,Vector3.zero) end
-		end
-	end
-end
--- Destructible prop broke (server-confirmed). power ~ size of the prop.
-function CombatFX:shatter(pos,normal,power,owner)
-	local k=math.clamp(power or 1,.5,2)
-	self.pool:burst(pos,normal,scaled({shard=math.floor(14*k),smoke=math.floor(9*k),spark=math.floor(6*k),mote=3},self.q),.5,Pal.Gold,owner)
-	self.fx:ring(pos-Vector3.new(0,.6,0),Vector3.yAxis,2.4*k,Pal.Void,.3)
-end
--- Locomotion
-function CombatFX:dash(pos,dir,owner)
-	-- dark streak behind and a floor scuff at the launch point
-	self.pool:burst(pos-dir*.8,-dir+Vector3.yAxis*.3,scaled({spark=6,smoke=8,wisp=6},self.q),.3,Pal.Violet,owner)
-	for i=1,3 do
-		local o=V(rnd(-1,1),rnd(-.8,1.6),rnd(-1,1))
-		self.fx:line(pos+o,pos+o-dir*rnd(3,5),i==1 and Pal.Pale or Pal.VioletBright,.06,.16,Vector3.zero)
-	end
-end
-function CombatFX:dodge(pos,dir,owner)
-	self.pool:burst(pos,Vector3.yAxis,scaled({wisp=10,smoke=8,mote=8},self.q),.2,Pal.Blue,owner)
-	self.fx:ring(pos-V(0,2.4,0),Vector3.yAxis,2.4,Pal.BlueBright,.25)
-end
-function CombatFX:jump(pos,owner)
-	self.pool:burst(pos-V(0,2.5,0),Vector3.yAxis,scaled({smoke=6,mote=6,wisp=3},self.q),0,nil,owner)
-	self.fx:ring(pos-V(0,2.45,0),Vector3.yAxis,1.8,Pal.Violet,.22)
-end
-function CombatFX:land(pos,normal,power,owner)
-	local heavy=(power or 0)>.95
-	self.pool:burst(pos,normal,scaled({smoke=if heavy then 14 else 6,mote=4,spark=if heavy then 8 else 2},self.q),if heavy then .6 else 0,Pal.Violet,owner)
-	self.fx:ring(pos+normal*.08,normal,if heavy then 4.4 else 2,Pal.Violet,if heavy then .4 else .22)
-end
--- Charge: energy converges on the blade tip. Called repeatedly while charging (rate-limited by Director).
-function CombatFX:charge(tip,level,owner)
-	for i=1,if self.q>.6 then 2 else 1 do
-		local v=rand:NextUnitVector()
-		self.fx:line(tip+v*(2.4-level*.8),tip+v*.15,i==1 and Pal.VioletBright or Pal.CrimsonBright,.05,.14,Vector3.yAxis*.3)
-	end
-	if level>.6 then self.pool:burst(tip,Vector3.yAxis,scaled({mote=1,spark=1},self.q),.2*level,Pal.CrimsonBright,owner) end
-end
--- Slash-end: residual energy bursting from the blade tip / drifting wisps
-function CombatFX:residue(tip,profile,owner)
-	local p=Profiles.Profiles[profile]
-	if not p then return end
-	self.pool:burst(tip,Vector3.yAxis,scaled({wisp=math.floor(p.wisps*.6),mote=math.floor(p.wisps*.5),smoke=math.floor(p.smokeRate*.12)},self.q),0,nil,owner)
-end
-return CombatFX
-
-end,
-["ReplicatedStorage/OneFrame/VFX/Director"]=function(script,require)
--- ONE FRAME | VFX Director. The only place where gameplay state becomes effects.
---
---   per actor : Director.attach(a) / Director.update(a,dt,stamp) / Director.detach(a)
---   global    : Director.start(R,parent) / Director.listen(remote) / Director.stop()
---
--- Route effects are fired from Routes.events(name): a list of {at,kind,...} in ROUTE seconds.
--- `elapsed=(stamp-state.start)*state.rate` is the same clock the pose uses, so a trail can never
--- begin before the weapon is actually moving. A new motion sequence (cancel, interrupt, hit)
--- hard-cancels the previous route's effects first.
-local Players=game:GetService("Players")
-local Routes=require(script.Parent.Parent.Route.Routes)
-local Motion=require(script.Parent.Parent.Motion)
-local Pool=require(script.Parent.Pool)
-local Slash=require(script.Parent.Slash)
-local Wind=require(script.Parent.Wind)
-local CombatFX=require(script.Parent.CombatFX)
-local Sound=require(script.Parent.Sound)
-local Profiles=require(script.Parent.SlashProfiles)
-
-local Director={}
-local V=Vector3.new
-local KIND={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
-local STALE=.22 -- an event later than this past its time is skipped (late join / hitch)
-local LODQ={[0]=1,.6,.3}
-
-local R,pool,cfx,folder,conn
-local rayParams=RaycastParams.new()
-rayParams.FilterType=Enum.RaycastFilterType.Exclude
-
-function Director.start(runtime,parent)
-	if folder then return end
-	R=runtime
-	folder=Instance.new("Folder") folder.Name="OF_VFX" folder.Parent=parent
-	pool=Pool.new(folder,16)
-	cfx=CombatFX.new(pool,R.fx,R.settings)
-	Sound.start(folder)
-	Director.pool,Director.fx=pool,cfx
-end
-function Director.stop()
-	if conn then conn:Disconnect() conn=nil end
-	Sound.stop()
-	if pool then pool:destroy() pool=nil end
-	if folder then folder:Destroy() folder=nil end
-	cfx=nil
-end
-
-local function qualityOf(a)
-	local q=(a.quality or 1)*(LODQ[a.lod] or .3)
-	if a.settings.EffectsReduced then q*=.5 end
-	return math.clamp(q,0,1)
-end
-
-function Director.attach(a)
-	a.v={slash=Slash.new(a.equip),wind=Wind.new(a),equip=a.equip,seq=-1,events={},idx=1,
-		floor=true,vy=0,dash=0,chargeAt=0,chargeOn=false}
-end
-local function cancelRoute(v)
-	if v.slash then v.slash:cancel() end
-	v.chargeOn=false
-	v.events=table.create(0) v.idx=1
-end
-function Director.detach(a)
-	local v=a.v
-	if not v then return end
-	if pool then pool:clearOwner(a) end
-	if v.slash then v.slash:cancel() v.slash:destroy() end
-	if v.wind then v.wind:destroy() end
-	a.v=nil
-end
-
-local function groundBelow(a,from)
-	rayParams.FilterDescendantsInstances={a.rig.model,folder,R.folder}
-	local r=workspace:Raycast(from,V(0,-14,0),rayParams)
-	if r then return r.Position,r.Normal end
-	if a.hitGround then return a.hitGround.Position,a.hitGround.Normal end
-	return a.rig.root.Position-V(0,3,0),Vector3.yAxis
-end
-
-local function fire(a,v,ev,q)
-	local e=a.equip
-	local tip=e.t
-	if ev.kind=="charge" then
-		v.chargeOn=true v.chargeEnd=ev.to
-	elseif ev.kind=="trailOn" then
-		v.chargeOn=false
-		if v.slash then v.slash:begin(ev.profile,q,a.state.power or 1) end
-		local pr=Profiles.Profiles[ev.profile]
-		if pr and tip then Sound.play(pr.sound or "SlashLight",tip) end
-	elseif ev.kind=="slash" then
-		local p=Profiles.Profiles[ev.profile]
-		if p and tip and q>.3 then
-			-- Mid-arc crack: a small spark/wisp shed from the blade, never a hit effect.
-			pool:burst(tip,V(0,1,0),{spark=math.floor(p.sparks*.12*q),wisp=math.floor(p.wisps*.3*q)},.0,nil,a)
-		end
-		if a.localPlayer and p and a.camera and p.kick and p.kick>.9 then a.v.kick=p.kick end
-	elseif ev.kind=="ground" then
-		if tip then
-			local pos,n=groundBelow(a,tip+V(0,2,0))
-			cfx:ground(pos,n,ev.heavy,a)
-			Sound.play("HitHeavy",pos,if ev.heavy then 1 else .6)
-		end
-	elseif ev.kind=="trailOff" then
-		if v.slash then v.slash:finish() end
-		v.chargeOn=false
-	elseif ev.kind=="residue" then
-		if tip then cfx:residue(tip,ev.profile,a) end
-	end
-end
-
-function Director.update(a,dt,stamp)
-	local v=a.v
-	if not v or not cfx then return end
-	local s=a.settings
-	if not s.Effects then
-		if v.slash and v.slash.active then cancelRoute(v) end
-		if v.wind then v.wind:update(dt,3,0) end
-		return
-	end
-	-- weapon swapped (R.replace): rebuild the slash rig on the new mount
-	if v.equip~=a.equip then
-		if v.slash then v.slash:destroy() end
-		v.slash=Slash.new(a.equip) v.equip=a.equip
-	end
-	local q=qualityOf(a)
-	cfx:setQuality(q)
-	local x=a.state
-	-- route timeline
-	if x.sequence~=v.seq then
-		cancelRoute(v)
-		v.seq=x.sequence
-		local name=x.move and x.move.name
-		if name then v.events=Routes.events(name) v.idx=1 end
-	end
-	local events=v.events
-	if #events>0 and x.move then
-		local elapsed=(stamp-x.start)*x.rate
-		while v.idx<=#events and events[v.idx].at<=elapsed do
-			local ev=events[v.idx]
-			if elapsed-ev.at<=STALE or ev.kind=="trailOff" then fire(a,v,ev,q) end
-			v.idx+=1
-		end
-	end
-	if v.slash then v.slash:update(dt,a.equip.b,a.equip.t) end
-	-- charge energy accumulation while the route is in its preparation phase
-	if v.chargeOn and a.equip.t and stamp>v.chargeAt and q>.25 then
-		v.chargeAt=stamp+.05/math.max(q,.3)
-		local elapsed=(stamp-x.start)*x.rate
-		cfx:charge(a.equip.t,math.clamp(elapsed/math.max(.1,v.chargeEnd or .5),0,1),a)
-	end
-	-- locomotion edges (driven by the predicted/replicated actor state, not by input)
-	local vel=a.vel or Vector3.zero
-	local root=a.rig.root
-	if a.floor and not v.floor and a.hitGround then
-		local power=math.clamp(-v.vy/60,0,1.5)
-		if power>.35 then Sound.play("Land",a.hitGround.Position,power) cfx:land(a.hitGround.Position,a.hitGround.Normal,power,a) end
-	elseif v.floor and not a.floor and vel.Y>10 then
-		Sound.play("Jump",root.Position)
-		cfx:jump(root.Position,a)
-	end
-	v.floor=a.floor
-	if not a.floor then v.vy=vel.Y end
-	local dashing=(a.dash or 0)>.35
-	if dashing and not v.dash then
-		local flat=V(vel.X,0,vel.Z)
-		local dir=if flat.Magnitude>1 then flat.Unit else root.CFrame.LookVector
-		Sound.play("Dash",root.Position)
-		if dir:Dot(root.CFrame.LookVector)<-.35 then cfx:dodge(root.Position,dir,a) else cfx:dash(root.Position,dir,a) end
-	end
-	v.dash=dashing
-	-- running wind
-	v.wind:update(dt,a.lod or 0,q)
-end
-
--- ===== server-authoritative strike events =====
-local function modelPos(m)
-	local r=m and m:FindFirstChild("HumanoidRootPart")
-	return r and r.Position
-end
-local function onStrike(kind,attacker,victim,reactionId,point,routeId,power)
-	if not cfx or typeof(point)~="Vector3" then return end
-	if not R.settings.Effects then return end
-	local ap,vp=modelPos(attacker),modelPos(victim)
-	local n=Vector3.yAxis
-	if ap and vp then
-		local d=V(ap.X-vp.X,0,ap.Z-vp.Z)
-		if d.Magnitude>.05 then n=d.Unit end
-	end
-	local name=Motion.AttackOrder[routeId]
-	local class=name and Routes.Routes[name] and Routes.Routes[name].class
-	local heavy=class=="heavy" or class=="finisher"
-	local owner=victim
-	local cam=workspace.CurrentCamera
-	if cam and (cam.CFrame.Position-point).Magnitude>170 then return end
-	if kind==KIND.Hit then cfx:hit(point,n,power,heavy,owner) Sound.play(if heavy then "HitHeavy" else "Hit",point)
-	elseif kind==KIND.Guard then cfx:block(point,n,owner) Sound.play("Block",point)
-	elseif kind==KIND.Parry or kind==KIND.Clash then cfx:parry(point,n,owner) Sound.play("Parry",point)
-	elseif kind==KIND.GuardBreak then cfx:guardBreak(point,n,owner) Sound.play("GuardBreak",point)
-	elseif kind==KIND.Prop then cfx:shatter(point,n,power,owner) Sound.play("Break",point)
-	elseif kind==KIND.Death then cfx:death(point,owner) Sound.play("Death",point)
-	elseif kind==KIND.Respawn then cfx:respawn(point,owner) end
-	-- camera feedback for the local player only (their own hit or being hit)
-	local me=Players.LocalPlayer and Players.LocalPlayer.Character
-	if R.camera and (victim==me or attacker==me) and (kind==KIND.Hit or kind==KIND.GuardBreak or kind==KIND.Parry) then
-		local k=(power or 1)*(if heavy then 1.3 else 1)
-		R.camera:kick(V(.4*k,(if victim==me then .3 else -.2),.3*k),kind==KIND.Parry,kind==KIND.GuardBreak)
-		local av=R.actors and R.actors[attacker]
-		if av and R.settings.Hitstop and kind~=KIND.Respawn then av.freeze=workspace:GetServerTimeNow()+(if heavy then .05 else .028) end
-	end
-end
-function Director.listen(remote)
-	if conn then conn:Disconnect() end
-	conn=remote.OnClientEvent:Connect(onStrike)
-end
-Director.onStrike=onStrike
-function Director.tick(dt)
-	if pool then pool:update(dt) end
-end
-function Director.stats()
-	return pool and {live=#pool.live,free=#pool.free,peak=pool.peak,denied=pool.denied} or nil
-end
-return Director
-
-end,
-["ReplicatedStorage/OneFrame/VFX/Palette"]=function(script,require)
--- ONE FRAME | Shared dark-magic visual language. Every effect pulls from here.
--- Obsidian black, abyssal ink, arterial crimson, midnight indigo, cold bone-silver, tarnished gold.
-local RGB=Color3.fromRGB
-local P={
-	Black=RGB(4,3,7), Ink=RGB(12,7,18), Void=RGB(24,10,38),
-	Violet=RGB(72,28,128), VioletBright=RGB(122,62,206),
-	Crimson=RGB(98,10,24), CrimsonBright=RGB(182,24,46),
-	Blue=RGB(16,22,58), BlueBright=RGB(52,76,152),
-	Pale=RGB(218,210,236), Gold=RGB(176,132,64),
-	Ash=RGB(36,30,44),
-	Leaf=RGB(156,78,102), LeafDark=RGB(68,26,40),
-}
-P.Texture={
-	Sparkle="rbxasset://textures/particles/sparkles_main.dds",
-	Smoke="rbxasset://textures/particles/smoke_main.dds",
-	Fire="rbxasset://textures/particles/fire_main.dds",
-}
-local NS,NK,CS,CK=NumberSequence.new,NumberSequenceKeypoint.new,ColorSequence.new,ColorSequenceKeypoint.new
-P.NS,P.NK,P.CS,P.CK=NS,NK,CS,CK
-function P.ramp(...)
-	local c={...}
-	local k={}
-	for i,col in c do k[i]=CK((i-1)/math.max(1,#c-1),col) end
-	return CS(k)
-end
--- Fade helper: opaque-ish start, fully transparent end.
-function P.fade(start,hold)
-	return NS({NK(0,start),NK(hold or .5,math.min(1,start+(1-start)*.35)),NK(1,1)})
-end
--- Dark-ink fade: holds weight longer before shredding into transparency.
-function P.darkFade(start,hold)
-	return NS({NK(0,start),NK(hold or .58,math.min(1,start+(1-start)*.22)),NK(.86,math.min(1,start+(1-start)*.68)),NK(1,1)})
-end
-function P.grow(a,b,c)
-	return NS({NK(0,a),NK(.35,b),NK(1,c or 0)})
-end
-return P
-
-end,
-["ReplicatedStorage/OneFrame/VFX/Pool"]=function(script,require)
--- ONE FRAME | Burst pool. A fixed set of anchored, invisible emitter parts. A burst borrows one,
--- emits a one-shot particle volley, and returns it when the longest particle has died.
--- One scheduler (Pool:update) drives all returns: no task.delay per effect, no leaks.
-local Pal=require(script.Parent.Palette)
-local Pool={}
-Pool.__index=Pool
-local CF=CFrame.new
-local NS,NK=Pal.NS,Pal.NK
-
-local function emitter(part,name,spec)
-	local e=Instance.new("ParticleEmitter")
-	e.Name=name e.Rate=0 e.Enabled=false
-	e.Texture=spec.tex e.Color=spec.color e.LightEmission=spec.emission e.LightInfluence=spec.influence or 0
-	e.Lifetime=NumberRange.new(spec.life[1],spec.life[2])
-	e.Speed=NumberRange.new(spec.speed[1],spec.speed[2])
-	e.SpreadAngle=Vector2.new(spec.spread,spec.spread)
-	e.Size=spec.size e.Transparency=spec.transparency
-	e.Drag=spec.drag or 0 e.Acceleration=spec.accel or Vector3.zero
-	e.Rotation=NumberRange.new(0,360) e.RotSpeed=NumberRange.new(-spec.rot,spec.rot)
-	e.LockedToPart=false e.ZOffset=spec.z or 0
-	e.EmissionDirection=Enum.NormalId.Top
-	e.Parent=part
-	return e
-end
--- Style table. Dark-first palette: high-contrast glints against dense obsidian ink.
-local styles={
-	spark={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.Pale,Pal.CrimsonBright,Pal.Crimson,Pal.Black),emission=.92,
-		life={.16,.40},speed={11,30},spread=68,size=NS({NK(0,.30),NK(1,0)}),transparency=NS({NK(0,0),NK(.65,.22),NK(1,1)}),drag=3.2,accel=Vector3.new(0,-18,0),rot=0},
-	wisp={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.VioletBright,Pal.Violet,Pal.Void,Pal.Black),emission=.42,
-		life={.50,1.05},speed={2,8},spread=180,size=NS({NK(0,.10),NK(.35,.62),NK(1,0)}),transparency=Pal.darkFade(.18,.52),drag=2.6,accel=Vector3.new(0,2.4,0),rot=160},
-	smoke={tex=Pal.Texture.Smoke,color=Pal.ramp(Pal.Ash,Pal.Ink,Pal.Black),emission=0,influence=.6,
-		life={.65,1.25},speed={1,6.5},spread=180,size=NS({NK(0,.85),NK(1,3.1)}),transparency=Pal.darkFade(.38,.58),drag=3.2,accel=Vector3.new(0,1.2,0),rot=70,z=-1},
-	mote={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.Pale,Pal.VioletBright,Pal.Void),emission=.78,
-		life={.75,1.35},speed={1,4.2},spread=180,size=NS({NK(0,.16),NK(.5,.28),NK(1,0)}),transparency=NS({NK(0,.05),NK(1,1)}),drag=1.6,accel=Vector3.new(0,3.6,0),rot=40},
-	shard={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.Gold,Pal.CrimsonBright,Pal.Crimson,Pal.Black),emission=.35,
-		life={.24,.56},speed={15,36},spread=42,size=NS({NK(0,.38),NK(1,.04)}),transparency=NS({NK(0,0),NK(1,1)}),drag=2.2,accel=Vector3.new(0,-42,0),rot=420},
-}
-local kinds={"spark","wisp","smoke","mote","shard"}
-local LIFE=1.4 -- longest particle (+ margin)
-
-function Pool.new(folder,count)
-	local self=setmetatable({folder=folder,free={},live={},peak=0,denied=0},Pool)
-	for i=1,count or 14 do
-		local p=Instance.new("Part")
-		p.Name="Burst" p.Anchored=true p.CanCollide=false p.CanQuery=false p.CanTouch=false p.CastShadow=false
-		p.Transparency=1 p.Size=Vector3.new(.4,.4,.4) p.Parent=folder
-		local o={part=p,emit={}}
-		for _,k in kinds do o.emit[k]=emitter(p,k,styles[k]) end
-		local light=Instance.new("PointLight") light.Range=8 light.Enabled=false light.Parent=p
-		o.light=light
-		table.insert(self.free,o)
-	end
-	return self
-end
--- counts = {spark=n, wisp=n, smoke=n, mote=n, shard=n}; color tints the flash only (particles keep palette)
-function Pool:burst(pos,normal,counts,flash,color,owner)
-	local o=table.remove(self.free)
-	if not o then self.denied+=1 return false end
-	o.age=0 o.owner=owner o.flash=flash or 0
-	local n=normal or Vector3.yAxis
-	-- Particles emit along the part's Top face: orient it to the surface normal.
-	o.part.CFrame=CF(pos)*CFrame.fromRotationBetweenVectors(Vector3.yAxis,n)
-	for k,e in o.emit do
-		local c=counts[k]
-		if c and c>0 then e:Emit(c) end
-	end
-	if flash and flash>0 then
-		o.light.Color=color or Pal.CrimsonBright o.light.Brightness=1.8*flash o.light.Enabled=true
-	end
-	table.insert(self.live,o)
-	self.peak=math.max(self.peak,#self.live)
-	return true
-end
-function Pool:release(i)
-	local o=self.live[i]
-	o.light.Enabled=false o.owner=nil
-	for _,e in o.emit do e:Clear() end
-	table.insert(self.free,o)
-	local n=#self.live
-	self.live[i]=self.live[n] self.live[n]=nil
-end
-function Pool:update(dt)
-	for i=#self.live,1,-1 do
-		local o=self.live[i]
-		o.age+=dt
-		if o.light.Enabled then
-			o.light.Brightness=o.light.Brightness*math.exp(-dt*16)
-			if o.age>.16 then o.light.Enabled=false end
-		end
-		if o.age>=LIFE then self:release(i) end
-	end
-end
--- Drop every live burst owned by `owner` (death/respawn/interrupt cleanup).
-function Pool:clearOwner(owner)
-	for i=#self.live,1,-1 do if self.live[i].owner==owner then self:release(i) end end
-end
-function Pool:destroy()
-	for _,o in self.live do o.part:Destroy() end
-	for _,o in self.free do o.part:Destroy() end
-	table.clear(self.live) table.clear(self.free)
-end
-return Pool
-
-end,
-["ReplicatedStorage/OneFrame/VFX/Slash"]=function(script,require)
--- ONE FRAME | Dark-magic slash rig. One persistent rig per actor (built lazily on the actor's
--- weapon mount). Nothing is spawned per swing: layers are toggled by authored route events,
--- so the cost of a slash is attribute writes, not instance creation.
--- Every ribbon is a Trail between two attachments that are pinned to the REAL blade each frame
--- (equip.b / equip.t), therefore the arc is the actual weapon trajectory.
-local Pal=require(script.Parent.Palette)
-local Profiles=require(script.Parent.SlashProfiles)
-local Slash={}
-Slash.__index=Slash
-local NS,NK=Pal.NS,Pal.NK
-local V=Vector3.new
-local function col(c) return Color3.fromRGB(c[1],c[2],c[3]) end
-local LAYERS={"core","aura","smoke","echo"}
-
-local function trail(mount,name,faceCamera)
-	local a0=Instance.new("Attachment") a0.Name="OF_"..name.."0" a0.Parent=mount
-	local a1=Instance.new("Attachment") a1.Name="OF_"..name.."1" a1.Parent=mount
-	local t=Instance.new("Trail")
-	t.Name="OF_"..name t.Attachment0=a0 t.Attachment1=a1 t.Enabled=false
-	t.FaceCamera=faceCamera t.MinLength=.02 t.MaxLength=40 t.LightInfluence=0
-	t.Parent=mount
-	return {trail=t,a0=a0,a1=a1}
-end
-local function emitter(att,name,tex)
-	local e=Instance.new("ParticleEmitter")
-	e.Name="OF_"..name e.Texture=tex e.Rate=0 e.Enabled=false e.LockedToPart=false
-	e.Parent=att
-	return e
-end
-
-function Slash.new(equip)
-	if not equip.mount then return nil end
-	local self=setmetatable({equip=equip,active=false,profile=nil,layers={},t=0,fade=0},Slash)
-	local mount=equip.mount
-	self.layers.core=trail(mount,"SlashCore",true)
-	self.layers.aura=trail(mount,"SlashAura",true)
-	self.layers.smoke=trail(mount,"SlashSmoke",false)
-	self.layers.echo=trail(mount,"SlashEcho",true)
-	local tip=Instance.new("Attachment") tip.Name="OF_SlashTip" tip.Parent=mount
-	self.tipAtt=tip
-	self.spark=emitter(tip,"SlashSparks",Pal.Texture.Sparkle)
-	self.wisp=emitter(tip,"SlashWisps",Pal.Texture.Sparkle)
-	self.smoke=emitter(tip,"SlashSmoke",Pal.Texture.Smoke)
-	local s=self.spark
-	s.Color=Pal.ramp(Pal.Pale,Pal.CrimsonBright,Pal.Crimson,Pal.Black) s.LightEmission=.95 s.Lifetime=NumberRange.new(.14,.34)
-	s.Speed=NumberRange.new(5,15) s.SpreadAngle=Vector2.new(32,32) s.Size=NS({NK(0,.22),NK(1,0)})
-	s.Transparency=NS({NK(0,0),NK(.65,.28),NK(1,1)}) s.Drag=4.2 s.Acceleration=V(0,-16,0) s.VelocityInheritance=.35
-	local w=self.wisp
-	w.Color=Pal.ramp(Pal.VioletBright,Pal.Violet,Pal.Void,Pal.Black) w.LightEmission=.42 w.Lifetime=NumberRange.new(.45,.95)
-	w.Speed=NumberRange.new(.4,2.8) w.SpreadAngle=Vector2.new(180,180) w.Size=NS({NK(0,.08),NK(.35,.48),NK(1,0)})
-	w.Transparency=Pal.darkFade(.18,.52) w.Drag=2.4 w.Acceleration=V(0,1.8,0) w.RotSpeed=NumberRange.new(-140,140) w.Rotation=NumberRange.new(0,360)
-	local m=self.smoke
-	m.Color=Pal.ramp(Pal.Ash,Pal.Ink,Pal.Black) m.LightEmission=0 m.LightInfluence=.65 m.Lifetime=NumberRange.new(.55,1.15)
-	m.Speed=NumberRange.new(.3,2.2) m.SpreadAngle=Vector2.new(180,180) m.Size=NS({NK(0,.65),NK(1,2.4)})
-	m.Transparency=Pal.darkFade(.42,.58) m.Drag=3.2 m.Acceleration=V(0,.9,0) m.ZOffset=-1 m.RotSpeed=NumberRange.new(-60,60) m.Rotation=NumberRange.new(0,360)
-	return self
-end
-
-local function layerStyle(t,spec,quality)
-	t.Lifetime=spec.life*(.72+.28*quality)
-	t.Color=ColorSequence.new(col(spec.c0),col(spec.c1))
-	if spec.tex=="smoke" then
-		t.Transparency=Pal.darkFade(spec.t0,.62)
-		t.WidthScale=NS({NK(0,spec.width*.85),NK(.28,spec.width),NK(.72,spec.width*.7),NK(1,0)})
-		t.LightEmission=0
-		t.LightInfluence=.65
-		t.Texture=Pal.Texture.Smoke
-		t.TextureMode=Enum.TextureMode.Stretch
-		t.TextureLength=1
-	else
-		t.Transparency=NS({NK(0,spec.t0),NK(.32,math.min(1,spec.t0+.22)),NK(1,1)})
-		t.WidthScale=NS({NK(0,spec.width),NK(.38,spec.width*.76),NK(1,0)})
-		t.LightEmission=spec.emit
-		t.LightInfluence=0
-		t.Texture=""
-	end
-end
-
--- Begin a slash profile. quality 0..1 reduces layers and emission (distance/perf scaling).
-function Slash:begin(name,quality,intensity)
-	local p=Profiles.Profiles[name]
-	if not p then return end
-	self.profile=p self.name=name self.active=true self.fade=0
-	self.quality=quality or 1
-	self.intensity=intensity or 1
-	for _,l in LAYERS do
-		local lay=self.layers[l]
-		local spec=p[l]
-		-- quality gating: lowest tier keeps only the core, then core+aura, then everything
-		local on=(l=="core") or (l=="aura" and self.quality>=.35) or (l=="echo" and self.quality>=.55) or (l=="smoke" and self.quality>=.7)
-		lay.on=on
-		if on then
-			layerStyle(lay.trail,spec,self.quality)
-			lay.trail:Clear()
-			lay.trail.Enabled=true
-		else lay.trail.Enabled=false end
-	end
-	local q=self.quality
-	self.spark.Rate=p.sparks*q*(self.intensity) self.spark.Enabled=q>=.35
-	self.wisp.Rate=p.wisps*4*q self.wisp.Enabled=q>=.5
-	self.smoke.Rate=p.smokeRate*q self.smoke.Enabled=q>=.7
-end
-
--- Per-frame: pin the ribbons to the real blade. b/t are world-space base and tip.
-function Slash:update(dt,b,t)
-	if not self.active or not b or not t then return end
-	local p=self.profile
-	for _,l in LAYERS do
-		local lay=self.layers[l]
-		if lay.on then
-			local spec=p[l]
-			lay.a0.WorldPosition=b:Lerp(t,spec.from)
-			lay.a1.WorldPosition=b:Lerp(t,spec.to)
-		end
-	end
-	self.tipAtt.WorldPosition=t
-end
-
--- Stop emitting. Ribbons already drawn keep fading on their own lifetime (natural dissipation).
-function Slash:finish()
-	if not self.active then return end
-	self.active=false
-	for _,l in LAYERS do self.layers[l].trail.Enabled=false end
-	self.spark.Enabled=false self.wisp.Enabled=false self.smoke.Enabled=false
-end
--- Hard stop for interrupt/death: also wipes drawn ribbons so nothing lingers after cancel.
-function Slash:cancel()
-	self.active=false
-	for _,l in LAYERS do local t=self.layers[l].trail t.Enabled=false t:Clear() end
-	self.spark.Enabled=false self.wisp.Enabled=false self.smoke.Enabled=false
-	self.spark:Clear() self.wisp:Clear() self.smoke:Clear()
-end
-function Slash:destroy()
-	for _,l in self.layers do
-		l.trail:Destroy() l.a0:Destroy() l.a1:Destroy()
-	end
-	self.tipAtt:Destroy()
-end
-return Slash
-
-end,
-["ReplicatedStorage/OneFrame/VFX/SlashProfiles"]=function(script,require)
--- ONE FRAME | Dark-style slash identities. Pure data: colours are {r,g,b} so this table is testable headless.
--- Layers (all follow the REAL blade via Trails; nothing is spawned at a guessed position):
---   core   razor-thin bone-silver / blood-glint cutting edge
---   aura   darker crimson/abyssal veil wrapping the arc (restrained light emission)
---   smoke  wide obsidian-ink wake (zero emission, heavy opacity, long decay)
---   echo   haunting bruise-violet/arterial after-ribbon that outlives the cut
--- from/to are fractions of the blade (0 = base, 1 = tip; >1 extends past the tip).
-local S={}
-local function layer(from,to,life,width,c0,c1,tr0,emit,tex)
-	return {from=from,to=to,life=life,width=width,c0=c0,c1=c1,t0=tr0,emit=emit,tex=tex}
-end
-local PALE,VIOLET,VB,CRIM,CRIMB,VOID,INK,BLACK,GOLD=
-	{218,210,236},{72,28,128},{122,62,206},{98,10,24},{182,24,46},{24,10,38},{12,7,18},{4,3,7},{176,132,64}
-S.Profiles={
-	FastHorizontal={
-		core=layer(.68,1.02,.10,.82,PALE,VB,.04,.85),
-		aura=layer(.24,1.16,.17,1.15,VIOLET,VOID,.34,.35),
-		smoke=layer(-.04,1.28,.28,1.45,INK,BLACK,.48,.0,"smoke"),
-		echo=layer(.46,1.04,.42,.95,VOID,BLACK,.56,.18),
-		sparks=24,wisps=6,smokeRate=26,
-		impact={flash=.42,ring=1.6,shards=8,dark=7,color=CRIMB},kick=.35,sound="SlashLight"},
-	ComboMulti={
-		core=layer(.64,1.02,.11,.88,PALE,CRIMB,.02,.92),
-		aura=layer(.18,1.18,.19,1.35,CRIM,VOID,.30,.42),
-		smoke=layer(-.06,1.32,.32,1.65,INK,BLACK,.44,0,"smoke"),
-		echo=layer(.38,1.08,.50,1.15,CRIM,BLACK,.48,.22),
-		sparks=30,wisps=8,smokeRate=34,
-		impact={flash=.50,ring=1.9,shards=10,dark=9,color=CRIMB},kick=.42,sound="SlashLight"},
-	Diagonal={
-		core=layer(.60,1.03,.13,.96,PALE,VB,.02,.95),
-		aura=layer(.12,1.22,.22,1.6,VIOLET,CRIM,.28,.45),
-		smoke=layer(-.08,1.38,.36,1.95,INK,BLACK,.40,0,"smoke"),
-		echo=layer(.32,1.10,.56,1.35,VIOLET,BLACK,.46,.24),
-		sparks=34,wisps=10,smokeRate=40,
-		impact={flash=.58,ring=2.2,shards=12,dark=10,color=VB},kick=.5,sound="SlashMid"},
-	HeavyVertical={
-		core=layer(.52,1.05,.19,1.45,PALE,CRIMB,.0,.98),
-		aura=layer(.06,1.30,.30,2.6,CRIM,VOID,.22,.50),
-		smoke=layer(-.16,1.50,.52,3.1,BLACK,BLACK,.34,0,"smoke"),
-		echo=layer(.26,1.14,.74,2.1,CRIM,BLACK,.40,.28),
-		sparks=48,wisps=14,smokeRate=62,
-		impact={flash=.82,ring=3.4,shards=16,dark=16,color=CRIMB,ground=true},kick=.9,sound="SlashHeavy"},
-	Charged={
-		core=layer(.46,1.06,.23,1.72,PALE,GOLD,.0,1),
-		aura=layer(.02,1.36,.36,3.2,VB,CRIM,.20,.58),
-		smoke=layer(-.20,1.58,.60,3.6,VOID,BLACK,.32,0,"smoke"),
-		echo=layer(.22,1.18,.86,2.5,VIOLET,BLACK,.36,.32),
-		sparks=66,wisps=18,smokeRate=78,
-		impact={flash=1.0,ring=4.2,shards=22,dark=22,color=VB,ground=true},kick=1.1,sound="SlashHeavy"},
-	Finisher={
-		core=layer(.42,1.08,.25,1.95,PALE,CRIMB,.0,1),
-		aura=layer(-.04,1.42,.40,3.5,CRIMB,VOID,.18,.62),
-		smoke=layer(-.24,1.66,.68,4.1,BLACK,BLACK,.28,0,"smoke"),
-		echo=layer(.18,1.24,.96,2.9,CRIM,BLACK,.34,.35),
-		sparks=82,wisps=24,smokeRate=92,
-		impact={flash=1.15,ring=4.8,shards=28,dark=26,color=CRIMB,ground=true},kick=1.35,sound="SlashFinisher"},
-	Aerial={
-		core=layer(.62,1.02,.12,.86,PALE,VB,.03,.90),
-		aura=layer(.18,1.18,.21,1.35,VIOLET,VOID,.34,.38),
-		smoke=layer(-.04,1.26,.32,1.55,INK,BLACK,.48,0,"smoke"),
-		echo=layer(.42,1.06,.48,1.1,VIOLET,BLACK,.52,.20),
-		sparks=28,wisps=12,smokeRate=28,
-		impact={flash=.48,ring=1.9,shards=9,dark=8,color=VB},kick=.4,sound="SlashLight"},
-	Thrust={
-		core=layer(.80,1.14,.09,.48,PALE,VB,.0,.95),
-		aura=layer(.48,1.28,.15,.85,VIOLET,VOID,.38,.36),
-		smoke=layer(.18,1.40,.25,1.05,INK,BLACK,.52,0,"smoke"),
-		echo=layer(.58,1.18,.36,.72,VOID,BLACK,.56,.16),
-		sparks=22,wisps=5,smokeRate=20,
-		impact={flash=.40,ring=1.35,shards=9,dark=6,color=PALE},kick=.38,sound="SlashLight"},
-	Plunge={
-		core=layer(.50,1.06,.16,1.55,PALE,VB,.0,.98),
-		aura=layer(.04,1.32,.28,2.7,VB,CRIM,.20,.55),
-		smoke=layer(-.18,1.52,.50,3.2,BLACK,BLACK,.32,0,"smoke"),
-		echo=layer(.24,1.16,.78,2.2,VIOLET,BLACK,.38,.30),
-		sparks=52,wisps=16,smokeRate=66,
-		impact={flash=.9,ring=3.8,shards=18,dark=18,color=VB,ground=true},kick=1.0,sound="SlashHeavy"},
-
-}
--- Ground impact is an event, not a blade ribbon. radius in studs.
-S.Ground={
-	Light={radius=3.4,cracks=6,dust=14,debris=6,dark=8},
-	Heavy={radius=6.0,cracks=10,dust=24,debris=12,dark=14},
-}
-S.Order={"FastHorizontal","ComboMulti","Diagonal","HeavyVertical","Charged","Finisher","Aerial","Thrust","Plunge"}
-return S
-
-end,
-["ReplicatedStorage/OneFrame/VFX/Sound"]=function(script,require)
--- ONE FRAME | Positional sound events. The project ships no audio, so the defaults below point at
--- Roblox's built-in client sounds (rbxasset://sounds/*). They are cosmetic placeholders chosen by
--- name from memory: a missing file is silent, never an error. To use real assets, replace the
--- `Bank` ids (asset ids like "rbxassetid://123") - nothing else needs to change.
--- A fixed pool of Sound objects is reused; at most MAX sounds play at once.
-local Sound={}
-local MAX=10
-local Bank={
-	SlashLight={id="rbxasset://sounds/swordslash.wav",vol=.45,pitch=1.25,jit=.08},
-	SlashMid={id="rbxasset://sounds/swordslash.wav",vol=.55,pitch=1.0,jit=.06},
-	SlashHeavy={id="rbxasset://sounds/swordlunge.wav",vol=.7,pitch=.78,jit=.05},
-	SlashFinisher={id="rbxasset://sounds/swordlunge.wav",vol=.85,pitch=.62,jit=.03},
-	Hit={id="rbxasset://sounds/snap.mp3",vol=.7,pitch=.85,jit=.1},
-	HitHeavy={id="rbxasset://sounds/bass.wav",vol=.8,pitch=1.1,jit=.05},
-	Block={id="rbxasset://sounds/snap.mp3",vol=.6,pitch=1.6,jit=.06},
-	Parry={id="rbxasset://sounds/electronicpingshort.wav",vol=.6,pitch=1.7,jit=.02},
-	GuardBreak={id="rbxasset://sounds/bass.wav",vol=.9,pitch=.7,jit=.02},
-	Death={id="rbxasset://sounds/uuhhh.mp3",vol=.5,pitch=.7,jit=.0},
-	Jump={id="rbxasset://sounds/action_jump.mp3",vol=.25,pitch=.9,jit=.05},
-	Land={id="rbxasset://sounds/action_jump_land.mp3",vol=.4,pitch=.8,jit=.05},
-	Dash={id="rbxasset://sounds/swordslash.wav",vol=.3,pitch=.6,jit=.05},
-	Break={id="rbxasset://sounds/bass.wav",vol=.7,pitch=1.4,jit=.1},
-}
-Sound.Bank=Bank
-local pool,folder,rand={},nil,nil
-function Sound.start(parent)
-	if folder then return end
-	rand=Random.new(55)
-	folder=Instance.new("Folder") folder.Name="OF_Sound" folder.Parent=parent
-	for i=1,MAX do
-		local p=Instance.new("Part") p.Anchored=true p.CanCollide=false p.CanQuery=false p.CanTouch=false p.Transparency=1 p.Size=Vector3.one*.2 p.Parent=folder
-		local s=Instance.new("Sound") s.RollOffMaxDistance=140 s.RollOffMinDistance=12 s.RollOffMode=Enum.RollOffMode.InverseTapered s.Parent=p
-		pool[i]={part=p,sound=s}
-	end
-end
-function Sound.play(name,pos,volScale,pitchScale)
-	local b=Bank[name]
-	if not b or not folder then return end
-	local slot
-	for _,o in pool do if not o.sound.IsPlaying then slot=o break end end
-	if not slot then return end -- all voices busy: drop, never queue
-	slot.part.Position=pos
-	local s=slot.sound
-	s.SoundId=b.id s.Volume=b.vol*(volScale or 1)
-	s.PlaybackSpeed=b.pitch*(pitchScale or 1)*(1+rand:NextNumber(-b.jit,b.jit))
-	s:Play()
-end
-function Sound.stop()
-	if folder then folder:Destroy() folder=nil end
-	table.clear(pool)
-end
-return Sound
-
-end,
-["ReplicatedStorage/OneFrame/VFX/Wind"]=function(script,require)
--- ONE FRAME | Running wind. The character appears to gather and shear the air around the body.
---
--- Model (all driven by REAL velocity/acceleration from the locomotion actor):
---   speed ratio  s   0..1  smoothed toward |v|/SprintSpeed (spring: rises quickly, falls slowly)
---   gather       g   0..1  rises with positive acceleration, decays at steady speed ("wind gathering")
---   helix        3 airflow ribbons orbit the velocity axis; because Trails persist, they leave
---                directional, fluid spiral streams behind instead of a static glowing shell.
---   legs         violet wisps from each foot (Trail) + sparkle emitter
---   ground       dust + sakura-leaf emitter at the ground contact point, rate ~ speed
--- On stop, s decays (rate 2.6/s) -> trails stop spawning -> existing ribbon fades by Lifetime.
-local Pal=require(script.Parent.Palette)
-local Wind={}
-Wind.__index=Wind
-local NS,NK=Pal.NS,Pal.NK
-local V=Vector3.new
-local HELIX=3
-
-local function att(parent,name) local a=Instance.new("Attachment") a.Name="OF_"..name a.Parent=parent return a end
-local function ribbon(parent,name,color0,color1,t0,emission)
-	local a0,a1=att(parent,name.."0"),att(parent,name.."1")
-	local t=Instance.new("Trail")
-	t.Name="OF_"..name t.Attachment0=a0 t.Attachment1=a1 t.Enabled=false t.FaceCamera=true
-	t.MinLength=.05 t.MaxLength=30 t.LightEmission=emission t.LightInfluence=.2
-	t.Color=ColorSequence.new(color0,color1)
-	t.Transparency=NS({NK(0,t0),NK(.5,math.min(1,t0+.2)),NK(1,1)})
-	t.WidthScale=NS({NK(0,1),NK(.6,.6),NK(1,0)})
-	t.Lifetime=.4
-	t.Parent=parent
-	return {t=t,a0=a0,a1=a1}
-end
-
-function Wind.new(a)
-	local r=a.rig
-	local model=r.model
-	local root=r.root
-	local self=setmetatable({a=a,root=root,s=0,g=0,spin=math.random()*6.28,leaves=0,wasMoving=false},Wind)
-	self.helix={}
-	for i=1,HELIX do
-		self.helix[i]=ribbon(root,"WindHelix"..i,Pal.VioletBright,Pal.Ink,.48,.32)
-		self.helix[i].t.Lifetime=.5
-	end
-	self.shoulder={ribbon(root,"WindShoulderL",Pal.BlueBright,Pal.Black,.55,.22),ribbon(root,"WindShoulderR",Pal.BlueBright,Pal.Black,.55,.22)}
-	self.legs={}
-	for _,name in {"Left Leg","Right Leg"} do
-		local leg=model:FindFirstChild(name)
-		if leg then
-			local rb=ribbon(leg,"LegWisp",Pal.Violet,Pal.Black,.38,.45)
-			rb.t.Lifetime=.3
-			rb.a0.Position=V(0,-leg.Size.Y*.5+.1,0) rb.a1.Position=V(0,leg.Size.Y*.1,0)
-			local e=Instance.new("ParticleEmitter")
-			e.Name="OF_LegMotes" e.Texture=Pal.Texture.Sparkle e.Rate=0 e.Enabled=false e.LockedToPart=false
-			e.Color=Pal.ramp(Pal.Pale,Pal.VioletBright,Pal.Void) e.LightEmission=.9
-			e.Lifetime=NumberRange.new(.3,.6) e.Speed=NumberRange.new(.3,2) e.SpreadAngle=Vector2.new(180,180)
-			e.Size=NS({NK(0,.22),NK(1,0)}) e.Transparency=NS({NK(0,.1),NK(1,1)}) e.Drag=2 e.Acceleration=V(0,1.5,0)
-			e.Parent=leg
-			table.insert(self.legs,{part=leg,r=rb,e=e})
-		end
-	end
-	-- Ground contact emitters live on a dedicated anchored part so they never inherit body motion.
-	local gp=Instance.new("Part")
-	gp.Name="OF_WindGround" gp.Anchored=true gp.CanCollide=false gp.CanQuery=false gp.CanTouch=false
-	gp.Transparency=1 gp.Size=V(1.4,.2,1.4) gp.Parent=a.folder
-	self.ground=gp
-	local dust=Instance.new("ParticleEmitter")
-	dust.Name="Dust" dust.Texture=Pal.Texture.Smoke dust.Rate=0 dust.Enabled=false dust.LockedToPart=false
-	dust.Color=ColorSequence.new(Color3.fromRGB(120,104,126)) dust.LightEmission=0 dust.LightInfluence=.7
-	dust.Lifetime=NumberRange.new(.35,.7) dust.Speed=NumberRange.new(1,4) dust.SpreadAngle=Vector2.new(35,35)
-	dust.Size=NS({NK(0,.5),NK(1,1.6)}) dust.Transparency=NS({NK(0,.7),NK(1,1)}) dust.Drag=3 dust.Acceleration=V(0,.8,0)
-	dust.EmissionDirection=Enum.NormalId.Top dust.Parent=gp
-	local leaf=Instance.new("ParticleEmitter")
-	leaf.Name="Leaves" leaf.Texture=Pal.Texture.Sparkle leaf.Rate=0 leaf.Enabled=false leaf.LockedToPart=false
-	leaf.Color=Pal.ramp(Pal.Leaf,Pal.LeafDark) leaf.LightEmission=.1 leaf.LightInfluence=1
-	leaf.Lifetime=NumberRange.new(.7,1.4) leaf.Speed=NumberRange.new(3,8) leaf.SpreadAngle=Vector2.new(50,50)
-	leaf.Size=NS({NK(0,.22),NK(1,.12)}) leaf.Transparency=NS({NK(0,0),NK(.8,.1),NK(1,1)}) leaf.Drag=1.2
-	leaf.Acceleration=V(0,-5,0) leaf.RotSpeed=NumberRange.new(-260,260) leaf.Rotation=NumberRange.new(0,360)
-	leaf.EmissionDirection=Enum.NormalId.Top leaf.Parent=gp
-	self.dust,self.leaf=dust,leaf
-	return self
-end
-
-local function setAll(self,on)
-	for _,h in self.helix do h.t.Enabled=on end
-	for _,h in self.shoulder do h.t.Enabled=on end
-end
-
--- lod: 0 full, 1 reduced, 2 minimal. quality 0..1 (FX.quality * settings.Quality)
-function Wind:update(dt,lod,quality)
-	local a=self.a
-	local vel=a.vel or Vector3.zero
-	local planar=V(vel.X,0,vel.Z)
-	local speed=planar.Magnitude
-	local target=math.clamp((speed-4)/(25-4),0,1)
-	if not a.floor then target*=.6 end
-	-- fast rise, slow fall: wind builds quickly, bleeds off naturally
-	local rate=if target>self.s then 7 else 2.6
-	self.s+=(target-self.s)*(1-math.exp(-rate*dt))
-	local acc=a.acc or Vector3.zero
-	local along=if speed>.5 then acc:Dot(planar/speed) else 0
-	local gTarget=math.clamp(along/40,0,1)
-	self.g+=(gTarget-self.g)*(1-math.exp(-(if gTarget>self.g then 10 else 3)*dt))
-	local s,g=self.s,self.g
-	local on=s>.06 and lod<3 and quality>.2
-	if not on then
-		if self.wasMoving then
-			setAll(self,false)
-			for _,l in self.legs do l.r.t.Enabled=false l.e.Enabled=false end
-			self.dust.Enabled=false self.leaf.Enabled=false
-			self.wasMoving=false
-		end
-		return
-	end
-	self.wasMoving=true
-	local root=self.root
-	local dir=if speed>.5 then planar/speed else root.CFrame.LookVector
-	local up=Vector3.yAxis
-	local right=dir:Cross(up)
-	if right.Magnitude<.01 then right=Vector3.xAxis end
-	right=right.Unit
-	local upv=right:Cross(dir).Unit
-	-- Radius: gathers tight on acceleration, relaxes outward at steady sprint.
-	local radius=1.25+.9*s-.55*g
-	self.spin+=dt*(3+7*s)
-	local center=root.Position+up*.2
-	local count=if lod==0 then HELIX elseif lod==1 then 2 else 1
-	for i=1,HELIX do
-		local h=self.helix[i]
-		local show=i<=count and s>(.22+.12*(i-1)) and quality>(.25+.1*i)
-		h.t.Enabled=show
-		if show then
-			local th=self.spin+(i-1)*(6.2832/HELIX)
-			local dirOff=right*math.cos(th)+upv*math.sin(th)
-			local p0=center+dirOff*radius-dir*.3*s
-			local p1=center+dirOff*(radius+.35+.25*s)-dir*.3*s
-			h.a0.WorldPosition=p0 h.a1.WorldPosition=p1
-			h.t.Lifetime=.28+.34*s
-			h.t.WidthScale=NS({NK(0,.6+.8*s),NK(1,0)})
-		end
-	end
-	-- Shoulder streaks: long, straight airflow behind the character at speed.
-	for k,sh in self.shoulder do
-		local show=s>.45 and lod<2 and quality>.4
-		sh.t.Enabled=show
-		if show then
-			local side=if k==1 then -1 else 1
-			local base=root.Position+right*side*1.35+up*(.9+.3*g)
-			sh.a0.WorldPosition=base sh.a1.WorldPosition=base+up*(.35+.35*s)
-			sh.t.Lifetime=.25+.35*s
-		end
-	end
-	for _,l in self.legs do
-		local show=s>.3 and lod<2 and quality>.45
-		l.r.t.Enabled=show
-		l.e.Enabled=show
-		l.e.Rate=(8+30*s)*quality
-	end
-	-- Ground: dust + leaves follow contact point.
-	local hit=a.hitGround
-	if a.floor and hit and s>.18 and lod<2 then
-		self.ground.CFrame=CFrame.new(hit.Position+hit.Normal*.1)*CFrame.fromRotationBetweenVectors(Vector3.yAxis,hit.Normal)
-		local back=-dir
-		self.dust.Rate=(10+34*s)*quality
-		self.dust.Acceleration=back*(2+6*s)+V(0,.8,0)
-		self.dust.Enabled=true
-		self.leaf.Rate=(3+16*s)*quality
-		self.leaf.Acceleration=back*(4+10*s)+V(0,-4,0)
-		self.leaf.Speed=NumberRange.new(2+3*s,6+6*s)
-		self.leaf.Enabled=quality>.4
-	else
-		self.dust.Enabled=false self.leaf.Enabled=false
-	end
-end
-
-function Wind:destroy()
-	for _,h in self.helix do h.t:Destroy() h.a0:Destroy() h.a1:Destroy() end
-	for _,h in self.shoulder do h.t:Destroy() h.a0:Destroy() h.a1:Destroy() end
-	for _,l in self.legs do l.r.t:Destroy() l.r.a0:Destroy() l.r.a1:Destroy() l.e:Destroy() end
-	if self.ground then self.ground:Destroy() end
-end
-return Wind
-
-end,
 ["ReplicatedStorage/OneFrame/Route/Reactions"]=function(script,require)
 -- ONE FRAME | Controlled hit-reaction library. Pure numbers, deterministic.
 -- Every reaction is an authored displacement + rotation + lift profile. The
@@ -7836,6 +4787,7 @@ local RS=game:GetService("RunService")
 local Lighting=game:GetService("Lighting")
 local Tags=game:GetService("CollectionService")
 local Pal=require(script.Parent.Parent.VFX.Palette)
+local Layout=require(script.Parent.Layout)
 local A={}
 local V,CF=Vector3.new,CFrame.new
 local NS,NK=Pal.NS,Pal.NK
@@ -7875,6 +4827,17 @@ function A.start(level) -- level: 0 low, 1 medium, 2 high
 		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(60,60),Acceleration=V(0,.35,0),Drag=.8,
 		Color=Pal.ramp(Pal.VioletBright,Pal.Violet),LightEmission=.8,LightInfluence=0,Size=NS({NK(0,.0),NK(.5,.35),NK(1,0)}),
 		Transparency=NS({NK(0,1),NK(.3,.35),NK(1,1)}),LockedToPart=false})
+	local qscale=({.5,1,1.4})[level+1]
+	local atmo=fx("Atmosphere","OF_Atmo",{Density=.0006,Haze=1.1,Color=Color3.fromRGB(190,180,205),Decay=Color3.fromRGB(120,110,140)})
+	local rain=emitter(anchor,"Rain",{Texture=Pal.Texture.Sparkle,Rate=0,Lifetime=NumberRange.new(.4,.7),Speed=NumberRange.new(70,90),
+		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(8,8),Acceleration=V(6,-120,2),Drag=.2,
+		Color=ColorSequence.new(Color3.fromRGB(180,195,225)),LightEmission=.1,LightInfluence=.8,Size=NS({NK(0,.1),NK(1,.08)}),
+		Transparency=NS({NK(0,.55),NK(1,.8)}),LockedToPart=false,Enabled=false})
+	local fireflies=emitter(anchor,"Fireflies",{Texture=Pal.Texture.Sparkle,Rate=0,Lifetime=NumberRange.new(3,5),Speed=NumberRange.new(.2,.8),
+		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(180,180),Acceleration=V(0,.15,0),Drag=1.2,
+		Color=Pal.ramp(Color3.fromRGB(200,255,150),Color3.fromRGB(120,200,90)),LightEmission=.9,LightInfluence=0,
+		Size=NS({NK(0,0),NK(.5,.18),NK(1,0)}),Transparency=NS({NK(0,1),NK(.3,.2),NK(1,1)}),LockedToPart=false,Enabled=false})
+	local weatherFrame=0
 	local function reg(p) if p:IsA("BasePart") then
 		-- pivot at the visual base: vertical extent differs for rotated cylinders (long axis X) vs balls
 		local vertical=if p.Shape==Enum.PartType.Cylinder then p.Size.X else p.Size.Y
@@ -7917,6 +4880,25 @@ function A.start(level) -- level: 0 low, 1 medium, 2 high
 				p.CFrame=CF(s.base)*rot*CF(-s.base)*s.origin
 			end
 		end
+		weatherFrame+=1
+		if weatherFrame%15==0 then
+			local weather=math.clamp((math.sin(t/47)+math.sin(t/19.3)*.5)*.5+.3,0,1)
+			local raining=weather>.72
+			rain.Enabled=raining and level>=1
+			rain.Rate=if raining then 70*qscale else 0
+			local reg=Layout.region(cp.X,cp.Z)
+			local clock=Lighting.ClockTime
+			local night=clock<6 or clock>19
+			local ff=(reg=="Forest" or reg=="SakuraValley") and night
+			fireflies.Enabled=ff and level>=1
+			fireflies.Rate=if ff then 5*qscale else 0
+			local density=.0006
+			local haze=1.1
+			if reg=="RockyPass" then density=.0011 haze=2.2 elseif reg=="RiverFalls" then haze=1.8 elseif reg=="SakuraValley" then haze=1.4 end
+			if raining then density+=.0006 haze+=1.2 end
+			atmo.Density+=(density-atmo.Density)*.25
+			atmo.Haze+=(haze-atmo.Haze)*.25
+		end
 	end)
 	conn={c1,c2,c3,c4,c5}
 end
@@ -7927,7 +4909,7 @@ function A.stop()
 	for p,s in sway do if p.Parent then p.CFrame=s.origin end end
 	table.clear(sway) table.clear(float)
 	if folder then folder:Destroy() folder=nil end
-	for _,n in {"OF_Grade","OF_Bloom","OF_DoF","OF_Rays"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+	for _,n in {"OF_Grade","OF_Bloom","OF_DoF","OF_Rays","OF_Atmo"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
 end
 return A
 
@@ -8565,5 +5547,3234 @@ function L.validate(W)
 end
 return L
 
+end,
+["ReplicatedStorage/OneFrame/VFX/CombatFX"]=function(script,require)
+-- ONE FRAME | Combat/locomotion effect library. Every function is stateless apart from the shared
+-- Pool/FX, takes world-space inputs, and returns immediately. All colours come from Palette.
+local Pal=require(script.Parent.Palette)
+local Profiles=require(script.Parent.SlashProfiles)
+local CombatFX={}
+CombatFX.__index=CombatFX
+local V=Vector3.new
+local rand=Random.new(1337)
+local function rnd(a,b) return rand:NextNumber(a or 0,b or 1) end
+local function scaled(counts,q)
+	local o={}
+	for k,v in counts do o[k]=math.floor(v*q+.5) end
+	return o
+end
+
+function CombatFX.new(pool,fx,settings)
+	return setmetatable({pool=pool,fx=fx,s=settings,q=1},CombatFX)
+end
+function CombatFX:setQuality(q) self.q=q end
+
+-- Radial dark-energy burst with an optional ring on the surface.
+function CombatFX:impact(pos,normal,spec,owner)
+	local q=self.q
+	self.pool:burst(pos,normal,scaled({spark=spec.shards or 8,shard=(spec.shards or 8)*.5,wisp=(spec.dark or 4),smoke=(spec.dark or 4)*.7,mote=(spec.dark or 4)*.5},q),spec.flash or 1,spec.color,owner)
+	if spec.ring and q>.3 then self.fx:ring(pos,normal,spec.ring,spec.color or Pal.Crimson,.32)
+	if spec.ring>2 and q>.45 then self.fx:ring(pos,normal,spec.ring*.72,Pal.Black,.44) end end
+end
+
+-- Weapon-on-flesh. `power` ~0.6..1.5 from server.
+function CombatFX:hit(pos,normal,power,heavy,owner)
+	local k=math.clamp(power or 1,.5,1.6)*(heavy and 1.35 or 1)
+	self:impact(pos,normal,{flash=.9*k,ring=1.2+1.6*k,shards=math.floor(8*k),dark=math.floor(5*k),color=Pal.CrimsonBright},owner)
+	-- a hard, short line along the strike direction reads as the "impact frame"
+	self.fx:line(pos-normal*.4,pos+normal*(1.6+k*1.6),Pal.Pale,.22+.1*k,.09,Vector3.zero)
+end
+function CombatFX:block(pos,normal,owner)
+	self:impact(pos,normal,{flash=.7,ring=1.6,shards=10,dark=2,color=Pal.Gold},owner)
+end
+function CombatFX:parry(pos,normal,owner)
+	-- perfect parry: white flash, gold ring, crisp radial lines. Distinct from block.
+	self:impact(pos,normal,{flash=1.6,ring=3.4,shards=20,dark=3,color=Pal.Pale},owner)
+	for i=1,6 do
+		local d=(normal+V(rnd(-1,1),rnd(-.2,1),rnd(-1,1))).Unit
+		self.fx:line(pos+d*.3,pos+d*(2.2+rnd()*1.6),i%2==0 and Pal.Gold or Pal.Pale,.09,.14,Vector3.zero)
+	end
+end
+function CombatFX:guardBreak(pos,normal,owner)
+	self:impact(pos,normal,{flash=1.4,ring=4.2,shards=24,dark=14,color=Pal.Crimson},owner)
+	self.fx:ring(pos,Vector3.yAxis,3.2,Pal.Violet,.4)
+end
+function CombatFX:death(pos,owner)
+	-- dissolving residue: upward violet motes, black smoke, one slow ring on the floor
+	self.pool:burst(pos,Vector3.yAxis,scaled({wisp=26,mote=30,smoke=22,spark=10},self.q),.6,Pal.Violet,owner)
+	self.fx:ring(pos-V(0,2.6,0),Vector3.yAxis,6,Pal.Void,.9)
+end
+function CombatFX:respawn(pos,owner)
+	self.pool:burst(pos,Vector3.yAxis,scaled({mote=28,wisp=14,spark=8},self.q),.8,Pal.VioletBright,owner)
+	self.fx:ring(pos-V(0,2.6,0),Vector3.yAxis,4.5,Pal.Pale,.6)
+end
+-- Ground impact for slams: expanding ring, radial crack lines, dust, debris. Heavy is bigger, darker.
+function CombatFX:ground(pos,normal,heavy,owner)
+	local g=if heavy then Profiles.Ground.Heavy else Profiles.Ground.Light
+	local q=self.q
+	self.pool:burst(pos,normal,scaled({smoke=g.dust,shard=g.debris,wisp=g.dark,spark=g.debris},q),if heavy then 1.2 else .7,Pal.Crimson,owner)
+	self.fx:ring(pos+normal*.08,normal,g.radius,if heavy then Pal.CrimsonBright else Pal.Violet,if heavy then .45 else .3)
+	if self.q>.4 then self.fx:scar(pos,normal,g.radius*(heavy and .8 or .55),Pal.Black) end
+	if q>.35 then
+		local tangent=normal:Cross(Vector3.xAxis)
+		if tangent.Magnitude<.1 then tangent=normal:Cross(Vector3.zAxis) end
+		tangent=tangent.Unit
+		local n=math.max(3,math.floor(g.cracks*q))
+		for i=1,n do
+			local ang=(i/n)*6.2832+rnd(-.2,.2)
+			local d=(CFrame.fromAxisAngle(normal,ang)*tangent)
+			self.fx:line(pos+d*.5+normal*.06,pos+d*g.radius*rnd(.7,1.1)+normal*.06,Pal.Black,.18+rnd()*.12,if heavy then 1.05 else .65,Vector3.zero)
+			if heavy and i%2==0 then self.fx:line(pos+d*.4+normal*.08,pos+d*g.radius*.62+normal*.08,Pal.Crimson,.06,.55,Vector3.zero) end
+		end
+	end
+end
+-- Destructible prop broke (server-confirmed). power ~ size of the prop.
+function CombatFX:shatter(pos,normal,power,owner)
+	local k=math.clamp(power or 1,.5,2)
+	self.pool:burst(pos,normal,scaled({shard=math.floor(14*k),smoke=math.floor(9*k),spark=math.floor(6*k),mote=3},self.q),.5,Pal.Gold,owner)
+	self.fx:ring(pos-Vector3.new(0,.6,0),Vector3.yAxis,2.4*k,Pal.Void,.3)
+end
+-- Locomotion
+function CombatFX:dash(pos,dir,owner)
+	-- dark streak behind and a floor scuff at the launch point
+	self.pool:burst(pos-dir*.8,-dir+Vector3.yAxis*.3,scaled({spark=6,smoke=8,wisp=6},self.q),.3,Pal.Violet,owner)
+	for i=1,3 do
+		local o=V(rnd(-1,1),rnd(-.8,1.6),rnd(-1,1))
+		self.fx:line(pos+o,pos+o-dir*rnd(3,5),i==1 and Pal.Pale or Pal.VioletBright,.06,.16,Vector3.zero)
+	end
+end
+function CombatFX:dodge(pos,dir,owner)
+	self.pool:burst(pos,Vector3.yAxis,scaled({wisp=10,smoke=8,mote=8},self.q),.2,Pal.Blue,owner)
+	self.fx:ring(pos-V(0,2.4,0),Vector3.yAxis,2.4,Pal.BlueBright,.25)
+end
+function CombatFX:jump(pos,owner)
+	self.pool:burst(pos-V(0,2.5,0),Vector3.yAxis,scaled({smoke=6,mote=6,wisp=3},self.q),0,nil,owner)
+	self.fx:ring(pos-V(0,2.45,0),Vector3.yAxis,1.8,Pal.Violet,.22)
+end
+function CombatFX:land(pos,normal,power,owner)
+	local heavy=(power or 0)>.95
+	self.pool:burst(pos,normal,scaled({smoke=if heavy then 14 else 6,mote=4,spark=if heavy then 8 else 2},self.q),if heavy then .6 else 0,Pal.Violet,owner)
+	self.fx:ring(pos+normal*.08,normal,if heavy then 4.4 else 2,Pal.Violet,if heavy then .4 else .22)
+end
+-- Charge: energy converges on the blade tip. Called repeatedly while charging (rate-limited by Director).
+function CombatFX:charge(tip,level,owner)
+	for i=1,if self.q>.6 then 2 else 1 do
+		local v=rand:NextUnitVector()
+		self.fx:line(tip+v*(2.4-level*.8),tip+v*.15,i==1 and Pal.VioletBright or Pal.CrimsonBright,.05,.14,Vector3.yAxis*.3)
+	end
+	if level>.6 then self.pool:burst(tip,Vector3.yAxis,scaled({mote=1,spark=1},self.q),.2*level,Pal.CrimsonBright,owner) end
+end
+-- Slash-end: residual energy bursting from the blade tip / drifting wisps
+function CombatFX:residue(tip,profile,owner)
+	local p=Profiles.Profiles[profile]
+	if not p then return end
+	self.pool:burst(tip,Vector3.yAxis,scaled({wisp=math.floor(p.wisps*.6),mote=math.floor(p.wisps*.5),smoke=math.floor(p.smokeRate*.12)},self.q),0,nil,owner)
+end
+return CombatFX
+
+end,
+["ReplicatedStorage/OneFrame/VFX/Director"]=function(script,require)
+-- ONE FRAME | VFX Director. The only place where gameplay state becomes effects.
+--
+--   per actor : Director.attach(a) / Director.update(a,dt,stamp) / Director.detach(a)
+--   global    : Director.start(R,parent) / Director.listen(remote) / Director.stop()
+--
+-- Route effects are fired from Routes.events(name): a list of {at,kind,...} in ROUTE seconds.
+-- `elapsed=(stamp-state.start)*state.rate` is the same clock the pose uses, so a trail can never
+-- begin before the weapon is actually moving. A new motion sequence (cancel, interrupt, hit)
+-- hard-cancels the previous route's effects first.
+local Players=game:GetService("Players")
+local Routes=require(script.Parent.Parent.Route.Routes)
+local Motion=require(script.Parent.Parent.Motion)
+local Pool=require(script.Parent.Pool)
+local Slash=require(script.Parent.Slash)
+local Wind=require(script.Parent.Wind)
+local CombatFX=require(script.Parent.CombatFX)
+local FlightFX=require(script.Parent.FlightFX)
+local Sound=require(script.Parent.Sound)
+local Profiles=require(script.Parent.SlashProfiles)
+
+local Director={}
+local V=Vector3.new
+local KIND={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
+local STALE=.22 -- an event later than this past its time is skipped (late join / hitch)
+local LODQ={[0]=1,.6,.3}
+
+local R,pool,cfx,ffx,folder,conn
+local rayParams=RaycastParams.new()
+rayParams.FilterType=Enum.RaycastFilterType.Exclude
+
+function Director.start(runtime,parent)
+	if folder then return end
+	R=runtime
+	folder=Instance.new("Folder") folder.Name="OF_VFX" folder.Parent=parent
+	pool=Pool.new(folder,16)
+	cfx=CombatFX.new(pool,R.fx,R.settings)
+	ffx=FlightFX.new(pool,R.fx,R.settings)
+	Sound.start(folder)
+	Director.pool,Director.fx=pool,cfx
+end
+function Director.stop()
+	if conn then conn:Disconnect() conn=nil end
+	Sound.stop()
+	if pool then pool:destroy() pool=nil end
+	if folder then folder:Destroy() folder=nil end
+cfx=nil ffx=nil
+end
+
+local function qualityOf(a)
+	local q=(a.quality or 1)*(LODQ[a.lod] or .3)
+	if a.settings.EffectsReduced then q*=.5 end
+	return math.clamp(q,0,1)
+end
+
+function Director.attach(a)
+	a.v={slash=Slash.new(a.equip),wind=Wind.new(a),equip=a.equip,seq=-1,events={},idx=1,
+		floor=true,vy=0,dash=0,chargeAt=0,chargeOn=false,flightPhase=0}
+end
+local function cancelRoute(v)
+	if v.slash then v.slash:cancel() end
+	v.chargeOn=false
+	v.events=table.create(0) v.idx=1
+end
+function Director.detach(a)
+	local v=a.v
+	if not v then return end
+	if pool then pool:clearOwner(a) end
+	if v.slash then v.slash:cancel() v.slash:destroy() end
+	if v.wind then v.wind:destroy() end
+	a.v=nil
+end
+
+local function groundBelow(a,from)
+	rayParams.FilterDescendantsInstances={a.rig.model,folder,R.folder}
+	local r=workspace:Raycast(from,V(0,-14,0),rayParams)
+	if r then return r.Position,r.Normal end
+	if a.hitGround then return a.hitGround.Position,a.hitGround.Normal end
+	return a.rig.root.Position-V(0,3,0),Vector3.yAxis
+end
+
+local function fire(a,v,ev,q)
+	local e=a.equip
+	local tip=e.t
+	if ev.kind=="charge" then
+		v.chargeOn=true v.chargeEnd=ev.to
+	elseif ev.kind=="trailOn" then
+		v.chargeOn=false
+		if v.slash then v.slash:begin(ev.profile,q,a.state.power or 1) end
+		local pr=Profiles.Profiles[ev.profile]
+		if pr and tip then Sound.play(pr.sound or "SlashLight",tip) end
+	elseif ev.kind=="slash" then
+		local p=Profiles.Profiles[ev.profile]
+		if p and tip and q>.3 then
+			-- Mid-arc crack: a small spark/wisp shed from the blade, never a hit effect.
+			pool:burst(tip,V(0,1,0),{spark=math.floor(p.sparks*.12*q),wisp=math.floor(p.wisps*.3*q)},.0,nil,a)
+		end
+		if a.localPlayer and p and a.camera and p.kick and p.kick>.9 then a.v.kick=p.kick end
+	elseif ev.kind=="ground" then
+		if tip then
+			local pos,n=groundBelow(a,tip+V(0,2,0))
+			cfx:ground(pos,n,ev.heavy,a)
+			Sound.play("HitHeavy",pos,if ev.heavy then 1 else .6)
+		end
+	elseif ev.kind=="trailOff" then
+		if v.slash then v.slash:finish() end
+		v.chargeOn=false
+	elseif ev.kind=="residue" then
+		if tip then cfx:residue(tip,ev.profile,a) end
+	end
+end
+
+function Director.update(a,dt,stamp)
+	local v=a.v
+	if not v or not cfx then return end
+	local s=a.settings
+	if not s.Effects then
+		if v.slash and v.slash.active then cancelRoute(v) end
+		if v.wind then v.wind:update(dt,3,0) end
+		return
+	end
+	-- weapon swapped (R.replace): rebuild the slash rig on the new mount
+	if v.equip~=a.equip then
+		if v.slash then v.slash:destroy() end
+		v.slash=Slash.new(a.equip) v.equip=a.equip
+	end
+	local q=qualityOf(a)
+	cfx:setQuality(q)
+	if ffx then ffx:setQuality(q) end
+	local x=a.state
+	-- route timeline
+	if x.sequence~=v.seq then
+		cancelRoute(v)
+		v.seq=x.sequence
+		local name=x.move and x.move.name
+		if name then v.events=Routes.events(name) v.idx=1 end
+	end
+	local events=v.events
+	if #events>0 and x.move then
+		local elapsed=(stamp-x.start)*x.rate
+		while v.idx<=#events and events[v.idx].at<=elapsed do
+			local ev=events[v.idx]
+			if elapsed-ev.at<=STALE or ev.kind=="trailOff" then fire(a,v,ev,q) end
+			v.idx+=1
+		end
+	end
+	if v.slash then v.slash:update(dt,a.equip.b,a.equip.t) end
+	-- charge energy accumulation while the route is in its preparation phase
+	if v.chargeOn and a.equip.t and stamp>v.chargeAt and q>.25 then
+		v.chargeAt=stamp+.05/math.max(q,.3)
+		local elapsed=(stamp-x.start)*x.rate
+		cfx:charge(a.equip.t,math.clamp(elapsed/math.max(.1,v.chargeEnd or .5),0,1),a)
+	end
+	-- locomotion edges (driven by the predicted/replicated actor state, not by input)
+	local vel=a.vel or Vector3.zero
+	local root=a.rig.root
+	if a.floor and not v.floor and a.hitGround then
+		local power=math.clamp(-v.vy/60,0,1.5)
+		if power>.35 then Sound.play("Land",a.hitGround.Position,power) cfx:land(a.hitGround.Position,a.hitGround.Normal,power,a) end
+	elseif v.floor and not a.floor and vel.Y>10 then
+		Sound.play("Jump",root.Position)
+		cfx:jump(root.Position,a)
+	end
+	v.floor=a.floor
+	if not a.floor then v.vy=vel.Y end
+	local dashing=(a.dash or 0)>.35
+	if dashing and not v.dash then
+		local flat=V(vel.X,0,vel.Z)
+		local dir=if flat.Magnitude>1 then flat.Unit else root.CFrame.LookVector
+		Sound.play("Dash",root.Position)
+		if dir:Dot(root.CFrame.LookVector)<-.35 then cfx:dodge(root.Position,dir,a) else cfx:dash(root.Position,dir,a) end
+	end
+	v.dash=dashing
+	-- flight phase edges -> FlightFX (takeoff / hover / landing)
+	local ph=(a.sim and a.sim.flightPhase) or 0
+	if ffx and ph~=v.flightPhase then
+		local prev=v.flightPhase
+		v.flightPhase=ph
+		if ph==1 then ffx:takeoff(a)
+		elseif prev>0 and ph==0 and a.floor then ffx:landing(a,math.clamp((a.land or 0)*1.4+.4,.4,1.6))
+		elseif ph==3 then Sound.play("Hover",a.rig.root.Position,.5) end
+	end
+	if ffx then ffx:update(a,dt,q,ph) end
+	-- running wind (flight mode strengthens the airflow ribbons)
+	v.wind:update(dt,a.lod or 0,q,if ph>0 then 1 else 0)
+end
+
+-- ===== server-authoritative strike events =====
+local function modelPos(m)
+	local r=m and m:FindFirstChild("HumanoidRootPart")
+	return r and r.Position
+end
+local function onStrike(kind,attacker,victim,reactionId,point,routeId,power)
+	if not cfx or typeof(point)~="Vector3" then return end
+	if not R.settings.Effects then return end
+	local ap,vp=modelPos(attacker),modelPos(victim)
+	local n=Vector3.yAxis
+	if ap and vp then
+		local d=V(ap.X-vp.X,0,ap.Z-vp.Z)
+		if d.Magnitude>.05 then n=d.Unit end
+	end
+	local name=Motion.AttackOrder[routeId]
+	local class=name and Routes.Routes[name] and Routes.Routes[name].class
+	local heavy=class=="heavy" or class=="finisher"
+	local owner=victim
+	local cam=workspace.CurrentCamera
+	if cam and (cam.CFrame.Position-point).Magnitude>170 then return end
+	if kind==KIND.Hit then cfx:hit(point,n,power,heavy,owner) Sound.play(if heavy then "HitHeavy" else "Hit",point)
+	elseif kind==KIND.Guard then cfx:block(point,n,owner) Sound.play("Block",point)
+	elseif kind==KIND.Parry or kind==KIND.Clash then cfx:parry(point,n,owner) Sound.play("Parry",point)
+	elseif kind==KIND.GuardBreak then cfx:guardBreak(point,n,owner) Sound.play("GuardBreak",point)
+	elseif kind==KIND.Prop then cfx:shatter(point,n,power,owner) Sound.play("Break",point)
+	elseif kind==KIND.Death then cfx:death(point,owner) Sound.play("Death",point)
+	elseif kind==KIND.Respawn then cfx:respawn(point,owner) end
+	-- camera feedback for the local player only (their own hit or being hit)
+	local me=Players.LocalPlayer and Players.LocalPlayer.Character
+	if R.camera and (victim==me or attacker==me) and (kind==KIND.Hit or kind==KIND.GuardBreak or kind==KIND.Parry) then
+		local k=(power or 1)*(if heavy then 1.3 else 1)
+		R.camera:kick(V(.4*k,(if victim==me then .3 else -.2),.3*k),kind==KIND.Parry,kind==KIND.GuardBreak)
+		local av=R.actors and R.actors[attacker]
+		if av and R.settings.Hitstop and kind~=KIND.Respawn then av.freeze=workspace:GetServerTimeNow()+(if heavy then .05 else .028) end
+	end
+end
+function Director.listen(remote)
+	if conn then conn:Disconnect() end
+	conn=remote.OnClientEvent:Connect(onStrike)
+end
+Director.onStrike=onStrike
+function Director.tick(dt)
+	if pool then pool:update(dt) end
+end
+function Director.stats()
+	return pool and {live=#pool.live,free=#pool.free,peak=pool.peak,denied=pool.denied} or nil
+end
+return Director
+
+end,
+["ReplicatedStorage/OneFrame/VFX/FlightFX"]=function(script,require)
+-- ONE FRAME | Flight presentation: takeoff burst, hover motes, boost streaks, landing impact.
+local Pal=require(script.Parent.Palette)
+local Sound=require(script.Parent.Sound)
+local FlightFX={}
+FlightFX.__index=FlightFX
+local V=Vector3.new
+function FlightFX.new(pool,fx,settings)
+	return setmetatable({pool=pool,fx=fx,s=settings,q=1},FlightFX)
+end
+function FlightFX:setQuality(q) self.q=q end
+function FlightFX:takeoff(a)
+	local root=a.rig.root
+	local pos=root.Position-V(0,2.4,0)
+	self.pool:burst(pos,V(0,1,0),{smoke=10,mote=8,wisp=6,spark=4},.5,Pal.VioletBright,a)
+	self.fx:ring(pos,V(0,1,0),3.2,Pal.VioletBright,.35)
+	Sound.play("Takeoff",root.Position)
+	if a.localPlayer and a.camera then a.camera:kick(V(.2,-.3,.25)) end
+end
+function FlightFX:landing(a,power)
+	local hit=a.hitGround
+	local pos=hit and hit.Position or a.rig.root.Position-V(0,2.6,0)
+	local n=hit and hit.Normal or V(0,1,0)
+	local k=math.clamp(power or .6,.3,1.6)
+	self.pool:burst(pos,n,{smoke=math.floor(12*k),shard=math.floor(6*k),mote=4,spark=math.floor(6*k)},.7*k,Pal.Violet,a)
+	self.fx:ring(pos+n*.08,n,2.5+2.5*k,Pal.VioletBright,.4)
+	if self.q>.4 then self.fx:scar(pos,n,1.6*k,Pal.Black) end
+	Sound.play("FlightLand",pos,k)
+	if a.localPlayer and a.camera then a.camera:kick(V(.3*k,.2,.35*k)) end
+end
+function FlightFX:update(a,dt,q,ph)
+	if ph<2 or not a.v then return end
+	local sim=a.sim
+	local root=a.rig.root
+	local t=os.clock()
+	if ph==3 and q>.4 and t>(a.v.hoverAt or 0) then
+		a.v.hoverAt=t+.12
+		self.pool:burst(root.Position-V(0,2.2,0),V(0,1,0),{mote=2,wisp=1},0,nil,a)
+	end
+	if sim and sim.flightBoost>.55 and q>.4 and t>(a.v.boostAt or 0) then
+		a.v.boostAt=t+.05
+		local dir=if a.vel.Magnitude>1 then a.vel.Unit else root.CFrame.LookVector
+		local p=root.Position+V(0,.5,0)
+		self.fx:line(p-dir*1.5,p-dir*6,Pal.BlueBright,.08,.14,V(0,.1,0))
+		if t>(a.v.boostSnd or 0) then a.v.boostSnd=t+.4 Sound.play("Boost",root.Position,.6) end
+	end
+end
+return FlightFX
+
+end,
+["ReplicatedStorage/OneFrame/VFX/Palette"]=function(script,require)
+-- ONE FRAME | Shared dark-magic visual language. Every effect pulls from here.
+-- Obsidian black, abyssal ink, arterial crimson, midnight indigo, cold bone-silver, tarnished gold.
+local RGB=Color3.fromRGB
+local P={
+	Black=RGB(4,3,7), Ink=RGB(12,7,18), Void=RGB(24,10,38),
+	Violet=RGB(72,28,128), VioletBright=RGB(122,62,206),
+	Crimson=RGB(98,10,24), CrimsonBright=RGB(182,24,46),
+	Blue=RGB(16,22,58), BlueBright=RGB(52,76,152),
+	Pale=RGB(218,210,236), Gold=RGB(176,132,64),
+	Ash=RGB(36,30,44),
+	Leaf=RGB(156,78,102), LeafDark=RGB(68,26,40),
+}
+P.Texture={
+	Sparkle="rbxasset://textures/particles/sparkles_main.dds",
+	Smoke="rbxasset://textures/particles/smoke_main.dds",
+	Fire="rbxasset://textures/particles/fire_main.dds",
+}
+local NS,NK,CS,CK=NumberSequence.new,NumberSequenceKeypoint.new,ColorSequence.new,ColorSequenceKeypoint.new
+P.NS,P.NK,P.CS,P.CK=NS,NK,CS,CK
+function P.ramp(...)
+	local c={...}
+	local k={}
+	for i,col in c do k[i]=CK((i-1)/math.max(1,#c-1),col) end
+	return CS(k)
+end
+-- Fade helper: opaque-ish start, fully transparent end.
+function P.fade(start,hold)
+	return NS({NK(0,start),NK(hold or .5,math.min(1,start+(1-start)*.35)),NK(1,1)})
+end
+-- Dark-ink fade: holds weight longer before shredding into transparency.
+function P.darkFade(start,hold)
+	return NS({NK(0,start),NK(hold or .58,math.min(1,start+(1-start)*.22)),NK(.86,math.min(1,start+(1-start)*.68)),NK(1,1)})
+end
+function P.grow(a,b,c)
+	return NS({NK(0,a),NK(.35,b),NK(1,c or 0)})
+end
+return P
+
+end,
+["ReplicatedStorage/OneFrame/VFX/Pool"]=function(script,require)
+-- ONE FRAME | Burst pool. A fixed set of anchored, invisible emitter parts. A burst borrows one,
+-- emits a one-shot particle volley, and returns it when the longest particle has died.
+-- One scheduler (Pool:update) drives all returns: no task.delay per effect, no leaks.
+local Pal=require(script.Parent.Palette)
+local Pool={}
+Pool.__index=Pool
+local CF=CFrame.new
+local NS,NK=Pal.NS,Pal.NK
+
+local function emitter(part,name,spec)
+	local e=Instance.new("ParticleEmitter")
+	e.Name=name e.Rate=0 e.Enabled=false
+	e.Texture=spec.tex e.Color=spec.color e.LightEmission=spec.emission e.LightInfluence=spec.influence or 0
+	e.Lifetime=NumberRange.new(spec.life[1],spec.life[2])
+	e.Speed=NumberRange.new(spec.speed[1],spec.speed[2])
+	e.SpreadAngle=Vector2.new(spec.spread,spec.spread)
+	e.Size=spec.size e.Transparency=spec.transparency
+	e.Drag=spec.drag or 0 e.Acceleration=spec.accel or Vector3.zero
+	e.Rotation=NumberRange.new(0,360) e.RotSpeed=NumberRange.new(-spec.rot,spec.rot)
+	e.LockedToPart=false e.ZOffset=spec.z or 0
+	e.EmissionDirection=Enum.NormalId.Top
+	e.Parent=part
+	return e
+end
+-- Style table. Dark-first palette: high-contrast glints against dense obsidian ink.
+local styles={
+	spark={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.Pale,Pal.CrimsonBright,Pal.Crimson,Pal.Black),emission=.92,
+		life={.16,.40},speed={11,30},spread=68,size=NS({NK(0,.30),NK(1,0)}),transparency=NS({NK(0,0),NK(.65,.22),NK(1,1)}),drag=3.2,accel=Vector3.new(0,-18,0),rot=0},
+	wisp={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.VioletBright,Pal.Violet,Pal.Void,Pal.Black),emission=.42,
+		life={.50,1.05},speed={2,8},spread=180,size=NS({NK(0,.10),NK(.35,.62),NK(1,0)}),transparency=Pal.darkFade(.18,.52),drag=2.6,accel=Vector3.new(0,2.4,0),rot=160},
+	smoke={tex=Pal.Texture.Smoke,color=Pal.ramp(Pal.Ash,Pal.Ink,Pal.Black),emission=0,influence=.6,
+		life={.65,1.25},speed={1,6.5},spread=180,size=NS({NK(0,.85),NK(1,3.1)}),transparency=Pal.darkFade(.38,.58),drag=3.2,accel=Vector3.new(0,1.2,0),rot=70,z=-1},
+	mote={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.Pale,Pal.VioletBright,Pal.Void),emission=.78,
+		life={.75,1.35},speed={1,4.2},spread=180,size=NS({NK(0,.16),NK(.5,.28),NK(1,0)}),transparency=NS({NK(0,.05),NK(1,1)}),drag=1.6,accel=Vector3.new(0,3.6,0),rot=40},
+	shard={tex=Pal.Texture.Sparkle,color=Pal.ramp(Pal.Gold,Pal.CrimsonBright,Pal.Crimson,Pal.Black),emission=.35,
+		life={.24,.56},speed={15,36},spread=42,size=NS({NK(0,.38),NK(1,.04)}),transparency=NS({NK(0,0),NK(1,1)}),drag=2.2,accel=Vector3.new(0,-42,0),rot=420},
+}
+local kinds={"spark","wisp","smoke","mote","shard"}
+local LIFE=1.4 -- longest particle (+ margin)
+
+function Pool.new(folder,count)
+	local self=setmetatable({folder=folder,free={},live={},peak=0,denied=0},Pool)
+	for i=1,count or 14 do
+		local p=Instance.new("Part")
+		p.Name="Burst" p.Anchored=true p.CanCollide=false p.CanQuery=false p.CanTouch=false p.CastShadow=false
+		p.Transparency=1 p.Size=Vector3.new(.4,.4,.4) p.Parent=folder
+		local o={part=p,emit={}}
+		for _,k in kinds do o.emit[k]=emitter(p,k,styles[k]) end
+		local light=Instance.new("PointLight") light.Range=8 light.Enabled=false light.Parent=p
+		o.light=light
+		table.insert(self.free,o)
+	end
+	return self
+end
+-- counts = {spark=n, wisp=n, smoke=n, mote=n, shard=n}; color tints the flash only (particles keep palette)
+function Pool:burst(pos,normal,counts,flash,color,owner)
+	local o=table.remove(self.free)
+	if not o then
+		if (flash or 0)>=.8 then
+			local pick,pickAge=nil,-1
+			for i,l in self.live do if (l.flash or 0)<.8 and l.age>pickAge then pick=i pickAge=l.age end end
+			if pick then self:release(pick) o=table.remove(self.free) end
+		end
+		if not o then self.denied+=1 return false end
+	end
+	o.age=0 o.owner=owner o.flash=flash or 0
+	local n=normal or Vector3.yAxis
+	-- Particles emit along the part's Top face: orient it to the surface normal.
+	o.part.CFrame=CF(pos)*CFrame.fromRotationBetweenVectors(Vector3.yAxis,n)
+	for k,e in o.emit do
+		local c=counts[k]
+		if c and c>0 then e:Emit(c) end
+	end
+	if flash and flash>0 then
+		o.light.Color=color or Pal.CrimsonBright o.light.Brightness=1.8*flash o.light.Enabled=true
+	end
+	table.insert(self.live,o)
+	self.peak=math.max(self.peak,#self.live)
+	return true
+end
+function Pool:release(i)
+	local o=self.live[i]
+	o.light.Enabled=false o.owner=nil
+	for _,e in o.emit do e:Clear() end
+	table.insert(self.free,o)
+	local n=#self.live
+	self.live[i]=self.live[n] self.live[n]=nil
+end
+function Pool:update(dt)
+	for i=#self.live,1,-1 do
+		local o=self.live[i]
+		o.age+=dt
+		if o.light.Enabled then
+			o.light.Brightness=o.light.Brightness*math.exp(-dt*16)
+			if o.age>.16 then o.light.Enabled=false end
+		end
+		if o.age>=LIFE then self:release(i) end
+	end
+end
+-- Drop every live burst owned by `owner` (death/respawn/interrupt cleanup).
+function Pool:clearOwner(owner)
+	for i=#self.live,1,-1 do if self.live[i].owner==owner then self:release(i) end end
+end
+function Pool:destroy()
+	for _,o in self.live do o.part:Destroy() end
+	for _,o in self.free do o.part:Destroy() end
+	table.clear(self.live) table.clear(self.free)
+end
+return Pool
+
+end,
+["ReplicatedStorage/OneFrame/VFX/Slash"]=function(script,require)
+-- ONE FRAME | Dark-magic slash rig. One persistent rig per actor (built lazily on the actor's
+-- weapon mount). Nothing is spawned per swing: layers are toggled by authored route events,
+-- so the cost of a slash is attribute writes, not instance creation.
+-- Every ribbon is a Trail between two attachments that are pinned to the REAL blade each frame
+-- (equip.b / equip.t), therefore the arc is the actual weapon trajectory.
+local Pal=require(script.Parent.Palette)
+local Profiles=require(script.Parent.SlashProfiles)
+local Slash={}
+Slash.__index=Slash
+local NS,NK=Pal.NS,Pal.NK
+local V=Vector3.new
+local function col(c) return Color3.fromRGB(c[1],c[2],c[3]) end
+local LAYERS={"core","aura","smoke","echo"}
+
+local function trail(mount,name,faceCamera)
+	local a0=Instance.new("Attachment") a0.Name="OF_"..name.."0" a0.Parent=mount
+	local a1=Instance.new("Attachment") a1.Name="OF_"..name.."1" a1.Parent=mount
+	local t=Instance.new("Trail")
+	t.Name="OF_"..name t.Attachment0=a0 t.Attachment1=a1 t.Enabled=false
+	t.FaceCamera=faceCamera t.MinLength=.02 t.MaxLength=40 t.LightInfluence=0
+	t.Parent=mount
+	return {trail=t,a0=a0,a1=a1}
+end
+local function emitter(att,name,tex)
+	local e=Instance.new("ParticleEmitter")
+	e.Name="OF_"..name e.Texture=tex e.Rate=0 e.Enabled=false e.LockedToPart=false
+	e.Parent=att
+	return e
+end
+
+function Slash.new(equip)
+	if not equip.mount then return nil end
+	local self=setmetatable({equip=equip,active=false,profile=nil,layers={},t=0,fade=0},Slash)
+	local mount=equip.mount
+	self.layers.core=trail(mount,"SlashCore",true)
+	self.layers.aura=trail(mount,"SlashAura",true)
+	self.layers.smoke=trail(mount,"SlashSmoke",false)
+	self.layers.echo=trail(mount,"SlashEcho",true)
+	local tip=Instance.new("Attachment") tip.Name="OF_SlashTip" tip.Parent=mount
+	self.tipAtt=tip
+	self.spark=emitter(tip,"SlashSparks",Pal.Texture.Sparkle)
+	self.wisp=emitter(tip,"SlashWisps",Pal.Texture.Sparkle)
+	self.smoke=emitter(tip,"SlashSmoke",Pal.Texture.Smoke)
+	local s=self.spark
+	s.Color=Pal.ramp(Pal.Pale,Pal.CrimsonBright,Pal.Crimson,Pal.Black) s.LightEmission=.95 s.Lifetime=NumberRange.new(.14,.34)
+	s.Speed=NumberRange.new(5,15) s.SpreadAngle=Vector2.new(32,32) s.Size=NS({NK(0,.22),NK(1,0)})
+	s.Transparency=NS({NK(0,0),NK(.65,.28),NK(1,1)}) s.Drag=4.2 s.Acceleration=V(0,-16,0) s.VelocityInheritance=.35
+	local w=self.wisp
+	w.Color=Pal.ramp(Pal.VioletBright,Pal.Violet,Pal.Void,Pal.Black) w.LightEmission=.42 w.Lifetime=NumberRange.new(.45,.95)
+	w.Speed=NumberRange.new(.4,2.8) w.SpreadAngle=Vector2.new(180,180) w.Size=NS({NK(0,.08),NK(.35,.48),NK(1,0)})
+	w.Transparency=Pal.darkFade(.18,.52) w.Drag=2.4 w.Acceleration=V(0,1.8,0) w.RotSpeed=NumberRange.new(-140,140) w.Rotation=NumberRange.new(0,360)
+	local m=self.smoke
+	m.Color=Pal.ramp(Pal.Ash,Pal.Ink,Pal.Black) m.LightEmission=0 m.LightInfluence=.65 m.Lifetime=NumberRange.new(.55,1.15)
+	m.Speed=NumberRange.new(.3,2.2) m.SpreadAngle=Vector2.new(180,180) m.Size=NS({NK(0,.65),NK(1,2.4)})
+	m.Transparency=Pal.darkFade(.42,.58) m.Drag=3.2 m.Acceleration=V(0,.9,0) m.ZOffset=-1 m.RotSpeed=NumberRange.new(-60,60) m.Rotation=NumberRange.new(0,360)
+	return self
+end
+
+local function layerStyle(t,spec,quality)
+	t.Lifetime=spec.life*(.72+.28*quality)
+	t.Color=ColorSequence.new(col(spec.c0),col(spec.c1))
+	if spec.tex=="smoke" then
+		t.Transparency=Pal.darkFade(spec.t0,.62)
+		t.WidthScale=NS({NK(0,spec.width*.85),NK(.28,spec.width),NK(.72,spec.width*.7),NK(1,0)})
+		t.LightEmission=0
+		t.LightInfluence=.65
+		t.Texture=Pal.Texture.Smoke
+		t.TextureMode=Enum.TextureMode.Stretch
+		t.TextureLength=1
+	else
+		t.Transparency=NS({NK(0,spec.t0),NK(.32,math.min(1,spec.t0+.22)),NK(1,1)})
+		t.WidthScale=NS({NK(0,spec.width),NK(.38,spec.width*.76),NK(1,0)})
+		t.LightEmission=spec.emit
+		t.LightInfluence=0
+		t.Texture=""
+	end
+end
+
+-- Begin a slash profile. quality 0..1 reduces layers and emission (distance/perf scaling).
+function Slash:begin(name,quality,intensity)
+	local p=Profiles.Profiles[name]
+	if not p then return end
+	self.profile=p self.name=name self.active=true self.fade=0
+	self.quality=quality or 1
+	self.intensity=intensity or 1
+	for _,l in LAYERS do
+		local lay=self.layers[l]
+		local spec=p[l]
+		-- quality gating: lowest tier keeps only the core, then core+aura, then everything
+		local on=(l=="core") or (l=="aura" and self.quality>=.35) or (l=="echo" and self.quality>=.55) or (l=="smoke" and self.quality>=.7)
+		lay.on=on
+		if on then
+			layerStyle(lay.trail,spec,self.quality)
+			lay.trail:Clear()
+			lay.trail.Enabled=true
+		else lay.trail.Enabled=false end
+	end
+	local q=self.quality
+	self.spark.Rate=p.sparks*q*(self.intensity) self.spark.Enabled=q>=.35
+	self.wisp.Rate=p.wisps*4*q self.wisp.Enabled=q>=.5
+	self.smoke.Rate=p.smokeRate*q self.smoke.Enabled=q>=.7
+end
+
+-- Per-frame: pin the ribbons to the real blade. b/t are world-space base and tip.
+function Slash:update(dt,b,t)
+	if not self.active or not b or not t then return end
+	local p=self.profile
+	for _,l in LAYERS do
+		local lay=self.layers[l]
+		if lay.on then
+			local spec=p[l]
+			lay.a0.WorldPosition=b:Lerp(t,spec.from)
+			lay.a1.WorldPosition=b:Lerp(t,spec.to)
+		end
+	end
+	self.tipAtt.WorldPosition=t
+end
+
+-- Stop emitting. Ribbons already drawn keep fading on their own lifetime (natural dissipation).
+function Slash:finish()
+	if not self.active then return end
+	self.active=false
+	for _,l in LAYERS do self.layers[l].trail.Enabled=false end
+	self.spark.Enabled=false self.wisp.Enabled=false self.smoke.Enabled=false
+end
+-- Hard stop for interrupt/death: also wipes drawn ribbons so nothing lingers after cancel.
+function Slash:cancel()
+	self.active=false
+	for _,l in LAYERS do local t=self.layers[l].trail t.Enabled=false t:Clear() end
+	self.spark.Enabled=false self.wisp.Enabled=false self.smoke.Enabled=false
+	self.spark:Clear() self.wisp:Clear() self.smoke:Clear()
+end
+function Slash:destroy()
+	for _,l in self.layers do
+		l.trail:Destroy() l.a0:Destroy() l.a1:Destroy()
+	end
+	self.tipAtt:Destroy()
+end
+return Slash
+
+end,
+["ReplicatedStorage/OneFrame/VFX/SlashProfiles"]=function(script,require)
+-- ONE FRAME | Dark-style slash identities. Pure data: colours are {r,g,b} so this table is testable headless.
+-- Layers (all follow the REAL blade via Trails; nothing is spawned at a guessed position):
+--   core   razor-thin bone-silver / blood-glint cutting edge
+--   aura   darker crimson/abyssal veil wrapping the arc (restrained light emission)
+--   smoke  wide obsidian-ink wake (zero emission, heavy opacity, long decay)
+--   echo   haunting bruise-violet/arterial after-ribbon that outlives the cut
+-- from/to are fractions of the blade (0 = base, 1 = tip; >1 extends past the tip).
+local S={}
+local function layer(from,to,life,width,c0,c1,tr0,emit,tex)
+	return {from=from,to=to,life=life,width=width,c0=c0,c1=c1,t0=tr0,emit=emit,tex=tex}
+end
+local PALE,VIOLET,VB,CRIM,CRIMB,VOID,INK,BLACK,GOLD=
+	{218,210,236},{72,28,128},{122,62,206},{98,10,24},{182,24,46},{24,10,38},{12,7,18},{4,3,7},{176,132,64}
+S.Profiles={
+	FastHorizontal={
+		core=layer(.68,1.02,.10,.82,PALE,VB,.04,.85),
+		aura=layer(.24,1.16,.17,1.15,VIOLET,VOID,.34,.35),
+		smoke=layer(-.04,1.28,.28,1.45,INK,BLACK,.48,.0,"smoke"),
+		echo=layer(.46,1.04,.42,.95,VOID,BLACK,.56,.18),
+		sparks=24,wisps=6,smokeRate=26,
+		impact={flash=.42,ring=1.6,shards=8,dark=7,color=CRIMB},kick=.35,sound="SlashLight"},
+	ComboMulti={
+		core=layer(.64,1.02,.11,.88,PALE,CRIMB,.02,.92),
+		aura=layer(.18,1.18,.19,1.35,CRIM,VOID,.30,.42),
+		smoke=layer(-.06,1.32,.32,1.65,INK,BLACK,.44,0,"smoke"),
+		echo=layer(.38,1.08,.50,1.15,CRIM,BLACK,.48,.22),
+		sparks=30,wisps=8,smokeRate=34,
+		impact={flash=.50,ring=1.9,shards=10,dark=9,color=CRIMB},kick=.42,sound="SlashLight"},
+	Diagonal={
+		core=layer(.60,1.03,.13,.96,PALE,VB,.02,.95),
+		aura=layer(.12,1.22,.22,1.6,VIOLET,CRIM,.28,.45),
+		smoke=layer(-.08,1.38,.36,1.95,INK,BLACK,.40,0,"smoke"),
+		echo=layer(.32,1.10,.56,1.35,VIOLET,BLACK,.46,.24),
+		sparks=34,wisps=10,smokeRate=40,
+		impact={flash=.58,ring=2.2,shards=12,dark=10,color=VB},kick=.5,sound="SlashMid"},
+	HeavyVertical={
+		core=layer(.52,1.05,.19,1.45,PALE,CRIMB,.0,.98),
+		aura=layer(.06,1.30,.30,2.6,CRIM,VOID,.22,.50),
+		smoke=layer(-.16,1.50,.52,3.1,BLACK,BLACK,.34,0,"smoke"),
+		echo=layer(.26,1.14,.74,2.1,CRIM,BLACK,.40,.28),
+		sparks=48,wisps=14,smokeRate=62,
+		impact={flash=.82,ring=3.4,shards=16,dark=16,color=CRIMB,ground=true},kick=.9,sound="SlashHeavy"},
+	Charged={
+		core=layer(.46,1.06,.23,1.72,PALE,GOLD,.0,1),
+		aura=layer(.02,1.36,.36,3.2,VB,CRIM,.20,.58),
+		smoke=layer(-.20,1.58,.60,3.6,VOID,BLACK,.32,0,"smoke"),
+		echo=layer(.22,1.18,.86,2.5,VIOLET,BLACK,.36,.32),
+		sparks=66,wisps=18,smokeRate=78,
+		impact={flash=1.0,ring=4.2,shards=22,dark=22,color=VB,ground=true},kick=1.1,sound="SlashHeavy"},
+	Finisher={
+		core=layer(.42,1.08,.25,1.95,PALE,CRIMB,.0,1),
+		aura=layer(-.04,1.42,.40,3.5,CRIMB,VOID,.18,.62),
+		smoke=layer(-.24,1.66,.68,4.1,BLACK,BLACK,.28,0,"smoke"),
+		echo=layer(.18,1.24,.96,2.9,CRIM,BLACK,.34,.35),
+		sparks=82,wisps=24,smokeRate=92,
+		impact={flash=1.15,ring=4.8,shards=28,dark=26,color=CRIMB,ground=true},kick=1.35,sound="SlashFinisher"},
+	Aerial={
+		core=layer(.62,1.02,.12,.86,PALE,VB,.03,.90),
+		aura=layer(.18,1.18,.21,1.35,VIOLET,VOID,.34,.38),
+		smoke=layer(-.04,1.26,.32,1.55,INK,BLACK,.48,0,"smoke"),
+		echo=layer(.42,1.06,.48,1.1,VIOLET,BLACK,.52,.20),
+		sparks=28,wisps=12,smokeRate=28,
+		impact={flash=.48,ring=1.9,shards=9,dark=8,color=VB},kick=.4,sound="SlashLight"},
+	Thrust={
+		core=layer(.80,1.14,.09,.48,PALE,VB,.0,.95),
+		aura=layer(.48,1.28,.15,.85,VIOLET,VOID,.38,.36),
+		smoke=layer(.18,1.40,.25,1.05,INK,BLACK,.52,0,"smoke"),
+		echo=layer(.58,1.18,.36,.72,VOID,BLACK,.56,.16),
+		sparks=22,wisps=5,smokeRate=20,
+		impact={flash=.40,ring=1.35,shards=9,dark=6,color=PALE},kick=.38,sound="SlashLight"},
+	Plunge={
+		core=layer(.50,1.06,.16,1.55,PALE,VB,.0,.98),
+		aura=layer(.04,1.32,.28,2.7,VB,CRIM,.20,.55),
+		smoke=layer(-.18,1.52,.50,3.2,BLACK,BLACK,.32,0,"smoke"),
+		echo=layer(.24,1.16,.78,2.2,VIOLET,BLACK,.38,.30),
+		sparks=52,wisps=16,smokeRate=66,
+		impact={flash=.9,ring=3.8,shards=18,dark=18,color=VB,ground=true},kick=1.0,sound="SlashHeavy"},
+
+}
+-- Ground impact is an event, not a blade ribbon. radius in studs.
+S.Ground={
+	Light={radius=3.4,cracks=6,dust=14,debris=6,dark=8},
+	Heavy={radius=6.0,cracks=10,dust=24,debris=12,dark=14},
+}
+S.Order={"FastHorizontal","ComboMulti","Diagonal","HeavyVertical","Charged","Finisher","Aerial","Thrust","Plunge"}
+return S
+
+end,
+["ReplicatedStorage/OneFrame/VFX/Sound"]=function(script,require)
+-- ONE FRAME | Positional sound events. The project ships no audio, so the defaults below point at
+-- Roblox's built-in client sounds (rbxasset://sounds/*). They are cosmetic placeholders chosen by
+-- name from memory: a missing file is silent, never an error. To use real assets, replace the
+-- `Bank` ids (asset ids like "rbxassetid://123") - nothing else needs to change.
+-- A fixed pool of Sound objects is reused; at most MAX sounds play at once.
+local Sound={}
+local MAX=10
+local Bank={
+	SlashLight={id="rbxasset://sounds/swordslash.wav",vol=.45,pitch=1.25,jit=.08},
+	SlashMid={id="rbxasset://sounds/swordslash.wav",vol=.55,pitch=1.0,jit=.06},
+	SlashHeavy={id="rbxasset://sounds/swordlunge.wav",vol=.7,pitch=.78,jit=.05},
+	SlashFinisher={id="rbxasset://sounds/swordlunge.wav",vol=.85,pitch=.62,jit=.03},
+	Hit={id="rbxasset://sounds/snap.mp3",vol=.7,pitch=.85,jit=.1},
+	HitHeavy={id="rbxasset://sounds/bass.wav",vol=.8,pitch=1.1,jit=.05},
+	Block={id="rbxasset://sounds/snap.mp3",vol=.6,pitch=1.6,jit=.06},
+	Parry={id="rbxasset://sounds/electronicpingshort.wav",vol=.6,pitch=1.7,jit=.02},
+	GuardBreak={id="rbxasset://sounds/bass.wav",vol=.9,pitch=.7,jit=.02},
+	Death={id="rbxasset://sounds/uuhhh.mp3",vol=.5,pitch=.7,jit=.0},
+	Jump={id="rbxasset://sounds/action_jump.mp3",vol=.25,pitch=.9,jit=.05},
+	Land={id="rbxasset://sounds/action_jump_land.mp3",vol=.4,pitch=.8,jit=.05},
+	Dash={id="rbxasset://sounds/swordslash.wav",vol=.3,pitch=.6,jit=.05},
+	Break={id="rbxasset://sounds/bass.wav",vol=.7,pitch=1.4,jit=.1},
+	Takeoff={id="rbxasset://sounds/action_jump.mp3",vol=.4,pitch=.7,jit=.04},
+	FlightLand={id="rbxasset://sounds/action_jump_land.mp3",vol=.55,pitch=.65,jit=.04},
+	Hover={id="rbxasset://sounds/electronicpingshort.wav",vol=.15,pitch=.5,jit=.02},
+	Boost={id="rbxasset://sounds/swordlunge.wav",vol=.35,pitch=1.3,jit=.05},
+}
+Sound.Bank=Bank
+local pool,folder,rand={},nil,nil
+function Sound.start(parent)
+	if folder then return end
+	rand=Random.new(55)
+	folder=Instance.new("Folder") folder.Name="OF_Sound" folder.Parent=parent
+	for i=1,MAX do
+		local p=Instance.new("Part") p.Anchored=true p.CanCollide=false p.CanQuery=false p.CanTouch=false p.Transparency=1 p.Size=Vector3.one*.2 p.Parent=folder
+		local s=Instance.new("Sound") s.RollOffMaxDistance=140 s.RollOffMinDistance=12 s.RollOffMode=Enum.RollOffMode.InverseTapered s.Parent=p
+		pool[i]={part=p,sound=s}
+	end
+end
+function Sound.play(name,pos,volScale,pitchScale)
+	local b=Bank[name]
+	if not b or not folder then return end
+	local slot
+	for _,o in pool do if not o.sound.IsPlaying then slot=o break end end
+	if not slot then return end -- all voices busy: drop, never queue
+	slot.part.Position=pos
+	local s=slot.sound
+	s.SoundId=b.id s.Volume=b.vol*(volScale or 1)
+	s.PlaybackSpeed=b.pitch*(pitchScale or 1)*(1+rand:NextNumber(-b.jit,b.jit))
+	s:Play()
+end
+function Sound.stop()
+	if folder then folder:Destroy() folder=nil end
+	table.clear(pool)
+end
+return Sound
+
+end,
+["ReplicatedStorage/OneFrame/VFX/Wind"]=function(script,require)
+-- ONE FRAME | Running wind. The character appears to gather and shear the air around the body.
+--
+-- Model (all driven by REAL velocity/acceleration from the locomotion actor):
+--   speed ratio  s   0..1  smoothed toward |v|/SprintSpeed (spring: rises quickly, falls slowly)
+--   gather       g   0..1  rises with positive acceleration, decays at steady speed ("wind gathering")
+--   helix        3 airflow ribbons orbit the velocity axis; because Trails persist, they leave
+--                directional, fluid spiral streams behind instead of a static glowing shell.
+--   legs         violet wisps from each foot (Trail) + sparkle emitter
+--   ground       dust + sakura-leaf emitter at the ground contact point, rate ~ speed
+-- On stop, s decays (rate 2.6/s) -> trails stop spawning -> existing ribbon fades by Lifetime.
+local Pal=require(script.Parent.Palette)
+local Wind={}
+Wind.__index=Wind
+local NS,NK=Pal.NS,Pal.NK
+local V=Vector3.new
+local HELIX=3
+
+local function att(parent,name) local a=Instance.new("Attachment") a.Name="OF_"..name a.Parent=parent return a end
+local function ribbon(parent,name,color0,color1,t0,emission)
+	local a0,a1=att(parent,name.."0"),att(parent,name.."1")
+	local t=Instance.new("Trail")
+	t.Name="OF_"..name t.Attachment0=a0 t.Attachment1=a1 t.Enabled=false t.FaceCamera=true
+	t.MinLength=.05 t.MaxLength=30 t.LightEmission=emission t.LightInfluence=.2
+	t.Color=ColorSequence.new(color0,color1)
+	t.Transparency=NS({NK(0,t0),NK(.5,math.min(1,t0+.2)),NK(1,1)})
+	t.WidthScale=NS({NK(0,1),NK(.6,.6),NK(1,0)})
+	t.Lifetime=.4
+	t.Parent=parent
+	return {t=t,a0=a0,a1=a1}
+end
+
+function Wind.new(a)
+	local r=a.rig
+	local model=r.model
+	local root=r.root
+	local self=setmetatable({a=a,root=root,s=0,g=0,spin=math.random()*6.28,leaves=0,wasMoving=false},Wind)
+	self.helix={}
+	for i=1,HELIX do
+		self.helix[i]=ribbon(root,"WindHelix"..i,Pal.VioletBright,Pal.Ink,.48,.32)
+		self.helix[i].t.Lifetime=.5
+	end
+	self.shoulder={ribbon(root,"WindShoulderL",Pal.BlueBright,Pal.Black,.55,.22),ribbon(root,"WindShoulderR",Pal.BlueBright,Pal.Black,.55,.22)}
+	self.legs={}
+	for _,name in {"Left Leg","Right Leg"} do
+		local leg=model:FindFirstChild(name)
+		if leg then
+			local rb=ribbon(leg,"LegWisp",Pal.Violet,Pal.Black,.38,.45)
+			rb.t.Lifetime=.3
+			rb.a0.Position=V(0,-leg.Size.Y*.5+.1,0) rb.a1.Position=V(0,leg.Size.Y*.1,0)
+			local e=Instance.new("ParticleEmitter")
+			e.Name="OF_LegMotes" e.Texture=Pal.Texture.Sparkle e.Rate=0 e.Enabled=false e.LockedToPart=false
+			e.Color=Pal.ramp(Pal.Pale,Pal.VioletBright,Pal.Void) e.LightEmission=.9
+			e.Lifetime=NumberRange.new(.3,.6) e.Speed=NumberRange.new(.3,2) e.SpreadAngle=Vector2.new(180,180)
+			e.Size=NS({NK(0,.22),NK(1,0)}) e.Transparency=NS({NK(0,.1),NK(1,1)}) e.Drag=2 e.Acceleration=V(0,1.5,0)
+			e.Parent=leg
+			table.insert(self.legs,{part=leg,r=rb,e=e})
+		end
+	end
+	-- Ground contact emitters live on a dedicated anchored part so they never inherit body motion.
+	local gp=Instance.new("Part")
+	gp.Name="OF_WindGround" gp.Anchored=true gp.CanCollide=false gp.CanQuery=false gp.CanTouch=false
+	gp.Transparency=1 gp.Size=V(1.4,.2,1.4) gp.Parent=a.folder
+	self.ground=gp
+	local dust=Instance.new("ParticleEmitter")
+	dust.Name="Dust" dust.Texture=Pal.Texture.Smoke dust.Rate=0 dust.Enabled=false dust.LockedToPart=false
+	dust.Color=ColorSequence.new(Color3.fromRGB(120,104,126)) dust.LightEmission=0 dust.LightInfluence=.7
+	dust.Lifetime=NumberRange.new(.35,.7) dust.Speed=NumberRange.new(1,4) dust.SpreadAngle=Vector2.new(35,35)
+	dust.Size=NS({NK(0,.5),NK(1,1.6)}) dust.Transparency=NS({NK(0,.7),NK(1,1)}) dust.Drag=3 dust.Acceleration=V(0,.8,0)
+	dust.EmissionDirection=Enum.NormalId.Top dust.Parent=gp
+	local leaf=Instance.new("ParticleEmitter")
+	leaf.Name="Leaves" leaf.Texture=Pal.Texture.Sparkle leaf.Rate=0 leaf.Enabled=false leaf.LockedToPart=false
+	leaf.Color=Pal.ramp(Pal.Leaf,Pal.LeafDark) leaf.LightEmission=.1 leaf.LightInfluence=1
+	leaf.Lifetime=NumberRange.new(.7,1.4) leaf.Speed=NumberRange.new(3,8) leaf.SpreadAngle=Vector2.new(50,50)
+	leaf.Size=NS({NK(0,.22),NK(1,.12)}) leaf.Transparency=NS({NK(0,0),NK(.8,.1),NK(1,1)}) leaf.Drag=1.2
+	leaf.Acceleration=V(0,-5,0) leaf.RotSpeed=NumberRange.new(-260,260) leaf.Rotation=NumberRange.new(0,360)
+	leaf.EmissionDirection=Enum.NormalId.Top leaf.Parent=gp
+	self.dust,self.leaf=dust,leaf
+	return self
+end
+
+local function setAll(self,on)
+	for _,h in self.helix do h.t.Enabled=on end
+	for _,h in self.shoulder do h.t.Enabled=on end
+end
+
+-- lod: 0 full, 1 reduced, 2 minimal. quality 0..1 (FX.quality * settings.Quality)
+function Wind:update(dt,lod,quality,flight)
+	flight=flight or 0
+	local a=self.a
+	local vel=a.vel or Vector3.zero
+	local planar=V(vel.X,0,vel.Z)
+	local speed=planar.Magnitude
+	local target=math.clamp((speed-4)/(25-4),0,1)
+	if not a.floor then target*=.6 end
+	target=math.max(target,flight*.9)
+	-- fast rise, slow fall: wind builds quickly, bleeds off naturally
+	local rate=if target>self.s then 7 else 2.6
+	self.s+=(target-self.s)*(1-math.exp(-rate*dt))
+	local acc=a.acc or Vector3.zero
+	local along=if speed>.5 then acc:Dot(planar/speed) else 0
+	local gTarget=math.clamp(along/40,0,1)
+	self.g+=(gTarget-self.g)*(1-math.exp(-(if gTarget>self.g then 10 else 3)*dt))
+	local s,g=self.s,self.g
+	local on=s>.06 and lod<3 and quality>.2
+	if not on then
+		if self.wasMoving then
+			setAll(self,false)
+			for _,l in self.legs do l.r.t.Enabled=false l.e.Enabled=false end
+			self.dust.Enabled=false self.leaf.Enabled=false
+			self.wasMoving=false
+		end
+		return
+	end
+	self.wasMoving=true
+	local root=self.root
+	local dir=if speed>.5 then planar/speed else root.CFrame.LookVector
+	local up=Vector3.yAxis
+	local right=dir:Cross(up)
+	if right.Magnitude<.01 then right=Vector3.xAxis end
+	right=right.Unit
+	local upv=right:Cross(dir).Unit
+	-- Radius: gathers tight on acceleration, relaxes outward at steady sprint.
+	local radius=1.25+.9*s-.55*g-.4*flight
+	self.spin+=dt*(3+7*s)
+	local center=root.Position+up*.2
+	local count=if lod==0 then HELIX elseif lod==1 then 2 else 1
+	for i=1,HELIX do
+		local h=self.helix[i]
+		local show=i<=count and s>(.22+.12*(i-1)) and quality>(.25+.1*i)
+		h.t.Enabled=show
+		if show then
+			local th=self.spin+(i-1)*(6.2832/HELIX)
+			local dirOff=right*math.cos(th)+upv*math.sin(th)
+			local p0=center+dirOff*radius-dir*.3*s
+			local p1=center+dirOff*(radius+.35+.25*s)-dir*.3*s
+			h.a0.WorldPosition=p0 h.a1.WorldPosition=p1
+			h.t.Lifetime=.28+.34*s+.25*flight
+			h.t.WidthScale=NS({NK(0,.6+.8*s),NK(1,0)})
+		end
+	end
+	-- Shoulder streaks: long, straight airflow behind the character at speed.
+	for k,sh in self.shoulder do
+		local show=s>.45 and lod<2 and quality>.4
+		sh.t.Enabled=show
+		if show then
+			local side=if k==1 then -1 else 1
+			local base=root.Position+right*side*1.35+up*(.9+.3*g)
+			sh.a0.WorldPosition=base sh.a1.WorldPosition=base+up*(.35+.35*s)
+			sh.t.Lifetime=.25+.35*s
+		end
+	end
+	for _,l in self.legs do
+		local show=s>.3 and lod<2 and quality>.45
+		l.r.t.Enabled=show
+		l.e.Enabled=show
+		l.e.Rate=(8+30*s)*quality
+	end
+	-- Ground: dust + leaves follow contact point.
+	local hit=a.hitGround
+	if a.floor and hit and s>.18 and lod<2 then
+		self.ground.CFrame=CFrame.new(hit.Position+hit.Normal*.1)*CFrame.fromRotationBetweenVectors(Vector3.yAxis,hit.Normal)
+		local back=-dir
+		self.dust.Rate=(10+34*s)*quality
+		self.dust.Acceleration=back*(2+6*s)+V(0,.8,0)
+		self.dust.Enabled=true
+		self.leaf.Rate=(3+16*s)*quality
+		self.leaf.Acceleration=back*(4+10*s)+V(0,-4,0)
+		self.leaf.Speed=NumberRange.new(2+3*s,6+6*s)
+		self.leaf.Enabled=quality>.4
+	else
+		self.dust.Enabled=false self.leaf.Enabled=false
+	end
+end
+
+function Wind:destroy()
+	for _,h in self.helix do h.t:Destroy() h.a0:Destroy() h.a1:Destroy() end
+	for _,h in self.shoulder do h.t:Destroy() h.a0:Destroy() h.a1:Destroy() end
+	for _,l in self.legs do l.r.t:Destroy() l.r.a0:Destroy() l.r.a1:Destroy() l.e:Destroy() end
+	if self.ground then self.ground:Destroy() end
+end
+return Wind
+
+end,
+["ServerStorage/CombatServer"]=function(script,require)
+-- ONE FRAME | Server-authoritative combat resolution for authored routes.
+-- Called once per fixed tick from Match.server.luau after every Simulation.step.
+-- Clients never report hits: they only send sanitized Intent packets (Protocol.sanitize).
+-- This module:
+--   * validates route + hit window timing from the SERVER's own simulation state
+--   * sweeps the blade segment (3 sub-samples per tick) against victim capsules
+--   * resolves parry / guard / hit, applies damage and authored reactions
+--   * broadcasts one compact Strike event to nearby clients for VFX / camera
+local storage=game:GetService("ReplicatedStorage").OneFrame
+local Tags=game:GetService("CollectionService")
+local Players=game:GetService("Players")
+local S=require(storage.Simulation)
+local T=require(storage.Tuning)
+local D=require(storage.Dynamics)
+local Routes=require(storage.Route.Routes)
+local Rx=require(storage.Route.Reactions)
+local Motion=require(storage.Motion)
+
+local C={}
+C.Kind={Hit=1,Guard=2,Parry=3,GuardBreak=4,Death=5,Respawn=6,Clash=7,Prop=8}
+local V=Vector3.new
+local VIEW=185
+local BROAD=10
+local capsuleTop,capsuleBottom,capsuleRadius=1.1,-2.1,.95
+
+local strike -- RemoteEvent
+local targets={}   -- non-player hittable models: model -> {h=Humanoid,root=Part,react=nil,...}
+local sanctuaries={}
+local props={}     -- destructible BaseParts tagged OF_Destructible: part -> {hp,max,solid,transparency,restore}
+local PROP_RESPAWN=28
+
+function C.init(remote)
+	strike=remote
+	local function addTarget(m)
+		local h=m:FindFirstChildOfClass("Humanoid")
+		local r=m:FindFirstChild("HumanoidRootPart")
+		if h and r then targets[m]={model=m,h=h,root=r,home=r.CFrame,max=h.MaxHealth,s=S.new(r.Position,select(2,r.CFrame:ToOrientation())),regen=0} end
+	end
+	for _,m in Tags:GetTagged("OF_Target") do addTarget(m) end
+	Tags:GetInstanceAddedSignal("OF_Target"):Connect(addTarget)
+	Tags:GetInstanceRemovedSignal("OF_Target"):Connect(function(m) targets[m]=nil end)
+	local function addProp(p)
+		if p:IsA("BasePart") then
+			local hp=p:GetAttribute("Hp") or 2
+			props[p]={hp=hp,max=hp,solid=p.CanCollide,trans=p.Transparency,restore=0}
+		end
+	end
+	for _,p in Tags:GetTagged("OF_Destructible") do addProp(p) end
+	Tags:GetInstanceAddedSignal("OF_Destructible"):Connect(addProp)
+	Tags:GetInstanceRemovedSignal("OF_Destructible"):Connect(function(p) props[p]=nil end)
+	local function addSanct(p) if p:IsA("BasePart") then sanctuaries[p]=true end end
+	for _,p in Tags:GetTagged("OF_Sanctuary") do addSanct(p) end
+	Tags:GetInstanceAddedSignal("OF_Sanctuary"):Connect(addSanct)
+	Tags:GetInstanceRemovedSignal("OF_Sanctuary"):Connect(function(p) sanctuaries[p]=nil end)
+end
+
+-- Sanctuary = any part tagged OF_Sanctuary whose box contains the point. No combat inside.
+local function inSanctuary(pos)
+	for p in sanctuaries do
+		if p.Parent then
+			local l=p.CFrame:PointToObjectSpace(pos)
+			local h=p.Size*.5
+			if math.abs(l.X)<=h.X and math.abs(l.Y)<=h.Y+6 and math.abs(l.Z)<=h.Z then return true end
+		end
+	end
+	return false
+end
+C.inSanctuary=inSanctuary
+
+local function broadcast(kind,at,attacker,victim,reaction,route,power)
+	if not strike then return end
+	local rid=if reaction then Rx.Ids[reaction] or 0 else 0
+	local routeId=Motion.AttackIds[route] or 0
+	for _,p in Players:GetPlayers() do
+		local c=p.Character
+		local root=c and c:FindFirstChild("HumanoidRootPart")
+		if root and (root.Position-at).Magnitude<VIEW then
+			strike:FireClient(p,kind,attacker,victim,rid,at,routeId,power or 1)
+		end
+	end
+end
+C.broadcast=broadcast
+
+local function bladeSamples(s)
+	local out={}
+	for _,f in {0,.5,1} do
+		out[#out+1]={s.oldBase:Lerp(s.base,f),s.oldTip:Lerp(s.tip,f)}
+	end
+	return out
+end
+
+local function victimFrame(vs)
+	local look=V(-math.sin(vs.yaw),0,-math.cos(vs.yaw))
+	return look
+end
+
+local function resolveVictim(att,vic,route,rname,point)
+	local as,vs=att.s,vic.s
+	if S.invulnerable(vs) then return end
+	local push=V(vs.pos.X-as.pos.X,0,vs.pos.Z-as.pos.Z)
+	if push.Magnitude<.05 then push=V(0,0,-1) end
+	push=push.Unit
+	local look=victimFrame(vs)
+	local toAtt=-push
+	local angle=math.deg(math.acos(math.clamp(look:Dot(toAtt),-1,1)))
+	local side=if look:Cross(toAtt).Y>=0 then 1 else -1
+	local vname,vt=S.routeOf(vs)
+	local vroute=vname and Routes.Routes[vname]
+	local at=point
+	-- Parry: precise window, frontal only.
+	if vroute and angle<100 and Routes.parryActive(vname,vt+1/T.Hz) then
+		S.openCounter(vs)
+		S.react(as,"Parried",-push.X,-push.Z,1,1)
+		vs.poise=0
+		broadcast(C.Kind.Parry,at,att.model,vic.model,"Parried",rname,1)
+		return "parry"
+	end
+	local guarding=vroute~=nil and Routes.guarding(vname,vt) and angle<100
+	local damage=route.damage or 0
+	local poiseDamage=route.poise or 0
+	local ctx={angle=angle,side=side,guarding=guarding,airborne=not vs.ground}
+	if guarding then
+		poiseDamage*=.8 damage*=.12
+	end
+	local poise,broken=Rx.poise(vs.poise,poiseDamage,100)
+	vs.poise=poise vs.lastHitClock=vs.clock
+	ctx.poiseBroken=broken
+	local reaction=Rx.select(route.reaction or "Light",ctx)
+	local def=Rx.Defs[reaction]
+	S.react(vs,reaction,push.X,push.Z,1,side)
+	if guarding and reaction~="GuardBreak" then
+		-- Guard stays up: the reaction pushes but must not cancel the guard pose.
+	end
+	if damage>0 and vic.h.Health>0 then vic.h:TakeDamage(damage) end
+	local kind=if reaction=="GuardBreak" then C.Kind.GuardBreak elseif guarding then C.Kind.Guard else C.Kind.Hit
+	broadcast(kind,at,att.model,vic.model,reaction,rname,def.power)
+	if vic.h.Health<=0 then broadcast(C.Kind.Death,at,att.model,vic.model,reaction,rname,1) end
+	-- Attacker feel: tiny hit-stop is cosmetic and sent to clients as def.hitstop; sim never pauses.
+	return "hit"
+end
+
+-- Player vs player / dummy resolution for one attacker.
+local function attackerStep(att,list)
+	local s=att.s
+	local name,elapsed=S.routeOf(s)
+	if not name then att.hitStart=nil return end
+	local route=Routes.Routes[name]
+	if not route or not route.hit then return end
+	local active,box=Routes.hitActive(name,elapsed)
+	if not active then return end
+	if att.hitStart~=s.attackStart then att.hitStart=s.attackStart att.hitSet={} end
+	if att.h.Health<=0 or inSanctuary(s.pos) then return end
+	local samples=bladeSamples(s)
+	local function tryTarget(key,vic)
+		if att.hitSet[key] or vic.h.Health<=0 then return end
+		local vs=vic.s
+		if (vs.pos-s.pos).Magnitude>BROAD+box.reach*T.Length then return end
+		if inSanctuary(vs.pos) then return end
+		local a=vs.pos+V(0,capsuleBottom,0)
+		local b=vs.pos+V(0,capsuleTop,0)
+		local best,bestPoint
+		for _,seg in samples do
+			local base,tip=seg[1],seg[2]
+			if box.reach~=1 then tip=base+(tip-base)*box.reach end
+			local mid,dist=D.closest(base,tip,a,b)
+			if not best or dist<best then best=dist bestPoint=mid end
+		end
+		if best and best<=capsuleRadius+box.radius then
+			att.hitSet[key]=true
+			resolveVictim(att,vic,route,name,bestPoint)
+		end
+	end
+	for _,other in list do
+		if other~=att then tryTarget(other.player,other) end
+	end
+	for m,t in targets do
+		tryTarget(m,t)
+	end
+	-- destructible props: closest approach of any blade sample to the prop's centre
+	local heavy=route.class=="heavy" or route.class=="finisher"
+	for p,st in props do
+		if st.hp>0 and p.Parent and not att.hitSet[p] and (p.Position-s.pos).Magnitude<BROAD+box.reach*T.Length+p.Size.Magnitude then
+			local reach=p.Size.Magnitude*.5
+			for _,seg in samples do
+				local _,dist=D.closest(seg[1],seg[2],p.Position,p.Position)
+				if dist<=reach*.8+.5 then
+					att.hitSet[p]=true
+					st.hp-=if heavy then 2 else 1
+					if st.hp<=0 then
+						p.Transparency=1 p.CanCollide=false p.CanQuery=false
+						st.restore=os.clock()+PROP_RESPAWN
+						broadcast(C.Kind.Prop,p.Position,att.model,att.model,nil,name,math.clamp(reach/1.5,.5,2))
+					else
+						broadcast(C.Kind.Hit,p.Position,att.model,att.model,"LightHit",name,.6)
+					end
+					break
+				end
+			end
+		end
+	end
+end
+
+local function propUpkeep()
+	local t=os.clock()
+	for p,st in props do
+		if st.hp<=0 and t>=st.restore and p.Parent then
+			st.hp=st.max p.Transparency=st.trans p.CanCollide=st.solid p.CanQuery=true
+		end
+	end
+end
+local function targetUpkeep(dt,now)
+	propUpkeep()
+	for m,t in targets do
+		if not m.Parent then targets[m]=nil continue end
+		local s=t.s
+		-- Dummies are anchored fixtures: they run the same reaction sampler to move, then return home.
+		if S.reactionOf(s) then
+			s.clock+=1
+			local react,rt,def=S.reactionOf(s)
+			if react then
+				local speed,yaw=Rx.sample(react,rt+1/T.Hz*.5,1/T.Hz,s.reactPower,s.reactSide)
+				s.pos+=V(s.reactDirX,0,s.reactDirZ)*speed/T.Hz
+				s.yaw+=yaw/T.Hz
+				t.root.CFrame=CFrame.new(s.pos)*CFrame.Angles(0,s.yaw,0)
+			end
+			t.regen=now+3
+		else
+			s.clock+=1
+			if t.regen>0 and now>t.regen then
+				t.root.CFrame=t.home t.h.Health=t.max t.regen=0
+				local _,yaw=t.home:ToOrientation()
+				s.pos=t.home.Position s.yaw=yaw s.poise=0 s.invulnUntil=0
+			end
+		end
+	end
+end
+
+-- Entry point: list = Match.server.luau record list (each has .s, .player, .model, .h)
+function C.step(list,now)
+	for _,att in list do
+		if att.h.Health>0 then attackerStep(att,list) end
+	end
+	targetUpkeep(1/T.Hz,now)
+end
+return C
+
+end,
+["ServerStorage/ContactChecks"]=function(script,require)
+-- Contact and protocol regression checks. Each group is isolated and reports
+-- its own failure instead of stopping the remaining checks.
+local V = Vector3.new
+
+return function(S, P, C)
+	local results = {}
+	local function group(name, run)
+		local ok, err = pcall(run)
+		table.insert(results, { name = name, ok = ok, error = if ok then nil else tostring(err) })
+	end
+	local function intent(fields)
+		local i = { move=V(0,0,0), yaw=0, attack=0, up=0,
+			step=false, jump=false, sprint=false, fly=false }
+		for k, v in fields or {} do i[k] = v end
+		return i
+	end
+	local function rec(now)
+		return { seq=0, stamp=now-.1, recv=now, budget=12, input=intent() }
+	end
+	local function accept(Pmod, r, now, seq, stamp, i)
+		return Pmod.accept(r, now, seq, stamp, i)
+	end
+
+	group("sweep high speed crossing", function()
+		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05)
+		assert(hit ~= nil, "crossing sweep missed blades")
+		assert(hit.time >= 0 and hit.time <= 1, "hit time outside frame")
+		assert(typeof(hit.point) == "Vector3" and typeof(hit.normal) == "Vector3", "missing contact geometry")
+		assert(math.abs(hit.normal.Magnitude-1) < 1e-4, "contact normal is not unit length")
+	end)
+
+	group("sweep start overlap", function()
+		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,-1,0),V(0,1,0),V(0,-1,0),V(0,1,0),.1)
+		assert(hit ~= nil and hit.time >= 0 and hit.time <= 1, "initial overlap not reported")
+	end)
+
+	group("sweep separated gap", function()
+		local hit = C.sweep(V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,2,-3),V(0,2,3),V(0,2,-3),V(0,2,3),.1)
+		assert(hit == nil, "separated blades reported contact")
+	end)
+
+	group("sweep parallel and degenerate inputs", function()
+		local parallel = C.sweep(V(0,0,0),V(2,0,0),V(0,0,0),V(2,0,0),
+			V(0,.2,0),V(2,.2,0),V(0,.2,0),V(2,.2,0),.1)
+		assert(parallel == nil, "parallel separated blades reported contact")
+		local point = C.sweep(V(0,0,0),V(0,0,0),V(0,0,0),V(0,0,0),
+			V(0,1,-2),V(0,1,-2),V(0,-1,2),V(0,-1,2),.05)
+		assert(point == nil or (point.time >= 0 and point.time <= 1), "degenerate result has invalid time")
+	end)
+
+	group("sweep repeated input stability", function()
+		local args = { V(-1,0,0),V(1,0,0),V(-1,0,0),V(1,0,0),
+			V(0,-1,-3),V(0,1,-3),V(0,-1,3),V(0,1,3),.05 }
+		local a = C.sweep(table.unpack(args))
+		local b = C.sweep(table.unpack(args))
+		assert((a == nil) == (b == nil), "repeated result presence differed")
+		if a then
+			assert(math.abs(a.time-b.time) < 1e-6, "repeated hit time differed")
+			assert((a.point-b.point).Magnitude < 1e-5, "repeated contact point differed")
+			assert((a.normal-b.normal).Magnitude < 1e-5, "repeated normal differed")
+		end
+	end)
+
+	group("protocol rejects stale, future, NaN and malformed packets", function()
+		local now, valid = 10, intent()
+		local cases = {
+			{ seq=1, stamp=now-1, input=valid },
+			{ seq=1, stamp=now+.2, input=valid },
+			{ seq=0/0, stamp=now, input=valid },
+			{ seq=1, stamp=now, input={ move=V(0,0,0), aim=V(0,0,0), yaw=0,
+				attack=0, up=0, step=false, jump=false, sprint=false,
+				fly=false, aim=V(1,0,0), active=4, pos=V(1e6,1e6,1e6), vitality=0, impulse=V(1e6,0,0) } },
+		}
+		for _, c in cases do
+			local r = rec(now)
+			assert(accept(P,r,now,c.seq,c.stamp,c.input) == nil, "malicious packet accepted")
+		end
+	end)
+
+	group("protocol rejects replay and duplicate sequence", function()
+		local now, r, i = 10, rec(10), intent()
+		assert(accept(P,r,now,1,now,i) == true, "valid packet rejected")
+		assert(accept(P,r,now,1,now,i) == nil, "duplicate sequence accepted")
+		assert(accept(P,r,now,1,now-.01,i) == nil, "replayed sequence accepted")
+	end)
+
+	group("protocol token budget rate limit", function()
+		local now, r, i = 10, rec(10), intent()
+		local accepted = 0
+		for seq=1,20 do if accept(P,r,now,seq,now,i) then accepted += 1 end end
+		assert(accepted == 12, "initial token budget did not limit burst")
+		assert(accept(P,r,now+.1,21,now+.1,i) == true, "reasonable refill did not permit input")
+	end)
+
+	group("preset swing preserves bounded blade momentum", function()
+		local s=S.new(V(0,3,0),0)
+		S.step(s,intent({attack=S.AttackIds.Draw}),nil)
+		for _=1,8 do S.step(s,intent(),nil) end
+		local before=s.omega
+		assert(before.Magnitude>0 and s.lastAttackId==S.AttackIds.Draw, "preset did not accelerate the blade")
+		for _=1,8 do S.step(s,intent(),nil) end
+		assert(s.omega.Magnitude>0 and s.omega.Magnitude<=S.MaxOmega+1e-5, "blade momentum was lost or unbounded")
+	end)
+
+	group("protocol pack and unpack roundtrip", function()
+		local s = S.new(V(2,4,-3),.4)
+		for _=1,20 do S.step(s,intent({attack=1}),nil) end
+		local copy = P.unpack(P.pack(s))
+		assert((copy.pos-s.pos).Magnitude < .01, "position roundtrip changed")
+		assert((copy.vel-s.vel).Magnitude < .01, "velocity roundtrip changed")
+		assert((copy.omega-s.omega).Magnitude < .01, "omega roundtrip changed")
+		assert((copy.aim-s.aim).Magnitude < .01 and (copy.swingFrom-s.swingFrom).Magnitude < .01, "aim path roundtrip changed")
+		assert(copy.attackId==s.attackId and copy.lastAttackId==s.lastAttackId and copy.attackStart==s.attackStart, "preset state changed")
+		assert(copy.active==1 and copy.flight==s.flight and copy.weaponDrawn==s.weaponDrawn, "owner or equipment state changed")
+	end)
+
+	group("persistent contact remains inert at rest",function()
+		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
+		local previous
+		for j=1,180 do
+			local hit=C.check(a,b,previous)
+			assert(hit and hit.age==j and hit.new==(j==1) and hit.impulse.Magnitude==0)
+			previous=hit
+		end
+	end)
+	group("opposed contact transfers bounded momentum",function()
+		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
+		a.oldBase-=Vector3.zAxis a.oldTip-=Vector3.zAxis
+		local c=C.check(a,b,nil)
+		assert(c and c.impulse.Magnitude>.01)
+		C.respond(a,c.point,c.impulse) C.respond(b,c.point,-c.impulse)
+		assert((a.vel+b.vel).Magnitude<.001 and a.omega.Magnitude<=14)
+	end)
+	group("consume exact input order once per tick",function()
+		local r=rec(4) r.pending={} r.applied=0
+		local first=intent({jump=true,up=1})
+		assert(P.enqueue(r,4,2,4,intent({sprint=true}),first))
+		assert(r.applied==0)
+		local a=P.consume(r,4)
+		assert(a.jump and a.up==0 and r.applied==1)
+		local b=P.consume(r,4.02)
+		assert(not b.jump and b.sprint and r.applied==2)
+		assert(not P.enqueue(r,4.03,3,4.03,intent(),first))
+		assert(P.consume(r,4.04).sprint and r.applied==2)
+	end)
+	group("crossing blades cannot rebound twice on separation",function()
+		local a,b=S.new(V(0,3,0),0),S.new(V(0,3,0),0)
+		a.base=V(-1,0,.15) a.tip=V(1,0,.15)
+		a.oldBase=V(-1,0,-.32) a.oldTip=V(1,0,-.32)
+		b.base=V(0,-1,0) b.tip=V(0,1,0) b.oldBase=b.base b.oldTip=b.tip
+		local first=C.check(a,b,nil)
+		assert(first and first.new and first.impulse.Magnitude>.01)
+		a.oldBase=a.base a.oldTip=a.tip
+		a.base+=V(0,0,.31) a.tip+=V(0,0,.31)
+		local after=C.check(a,b,first)
+		assert(not after or after.impulse.Magnitude==0)
+	end)
+	return results
+end
+end,
+["ServerStorage/MotionChecks"]=function(script,require)
+-- Offline fixed-dt replay against the same pose modules and world plane used by the lab.
+return function(root)
+	local Rig,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
+	local stats={}
+	for _,hz in {30,60,120} do
+		local dt=1/hz
+		local storage=Instance.new("Folder")
+		local model=game.ServerStorage.OF_LabRig:Clone()
+		model.Parent=storage
+		local rig=Rig.new(model)
+		local s=S.new(Vector3.new(12,3,12),0)
+		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
+		L.init(a)
+		local slip,support,rate,ms,dist,maxGap=0,0,0,0,0,0
+		local function advance(i)
+			local intent={move=Vector3.zero,yaw=0}
+			if i>=60 and i<135 then intent.move=-Vector3.zAxis end
+			if i>=135 and i<210 then intent.move=-Vector3.zAxis intent.sprint=true end
+			if i>=240 and i<291 then intent.yaw=1.38 end
+			if i==300 then intent.step=true intent.move=Vector3.xAxis end
+			if i==360 then intent.jump=true end
+			if i==420 or i==540 then intent.attack=S.AttackIds.Cross end
+			local prior=s.attackStart
+			S.step(s,intent,nil)
+			if s.attackStart~=prior and s.attackId>0 then M.start(a.state,S.AttackOrder[s.attackId],i/60,{force=true}) end
+		end
+		local tick=0
+		local start=os.clock()
+		for f=1,hz*10 do
+			local t=f*dt
+			while tick<math.floor(t*60+.001) do tick+=1 advance(tick) end
+			a.frame=S.root(s)+s.vel*(t-tick/60)
+			L.update(a,dt,t)
+			slip=math.max(slip,a.drift)
+			rate=math.max(rate,a.rig.peakRate)
+			if a.planted>0 then support+=1 end
+			local gap=(a.rig.goals.R*Vector3.new(0,-.335*a.rig.j.R.Part1.Size.Y,0)-s.grip-(a.frame.Position-s.pos)).Magnitude
+			maxGap=math.max(maxGap,gap)
+			assert(a.com.Magnitude<200 and a.pelvis.Magnitude<200)
+		end
+		ms=(os.clock()-start)*1000/(hz*10)
+		table.insert(stats,{hz=hz,meanMs=ms,slip=slip,angular=rate,lockFrames=support,stepCount=a.stepCount,corrections=a.corrected,maxGripGap=maxGap,finish=s.pos})
+		rig:destroy() storage:Destroy()
+	end
+	return stats
+end
+end,
+["ServerStorage/OneFrameGuide"]=function(script,require)
+-- Studio reference. This module has no gameplay effects.
+return [==[
+# ONE FRAME · R6 laboratory
+
+Play in the existing Studio session. All movement and review are designed for the native StarterCharacter. Use a single local client for inspection. This place is a development build.
+
+## Desktop controls
+
+| Input | Action |
+| --- | --- |
+| Mouse | Orbit manually |
+| WASD and Shift | Travel and sprint |
+| Left mouse | Draw if sheathed; cross swing if drawn |
+| 1, 2, 3, 4 | Reverse, overhead, rising, diagonal swings |
+| E, R, Z, X, C | Thrust, heavy, lunge, turning, aerial swings |
+| G, V | Block pose, parry pose |
+| B | Sheathe sword |
+| Mouse wheel | Zoom |
+| Q | Directional Flash Step or aerial Sky Step when burst allows |
+| Space | Jump or ascend in flight |
+| F and left Control | Toggle flight and descend |
+| Left Alt | Release or recapture the pointer |
+| F4 | Open or close previews, tuning and diagnostics |
+
+The temporary test sword uses a configurable two-handed grip. Buttons select authored swing poses; the server simulates the blade along each preset trajectory with bounded torque. There is no direct limb steering, target lock or automatic defensive interception. Transfers, unarmed damage and elimination remain unfinished.
+
+## Review
+
+The Anchor on the center circle holds a stationary blade. Use the preset keys to review authored trajectories and physical contact. Inspect → Velocity and balance shows body direction, support normals, motion vectors and transient contact vectors. Inspect → Tip path plots recent samples. The HUD shows the current swing, burst, exertion, projected leg drift, estimated frame rate and local script time.
+
+Heavy and the other named actions are Studio-only visual studies. They cannot report hits to the server. The test sword and connected fabric rig exist in Play only. Effects start disabled. No gear template is needed.
+
+See docs/CURRENT_STATE.md for remaining work and docs/TEST_MATRIX.md for reproducible tests. The offline viewer in ONE FRAME - R6 Review/index.html includes stationary angles, adjustable playback speed, frame stepping and note export. The six short main videos each show normal and half-speed playback.
+]==]
+end,
+["ServerStorage/OneFrameLab"]=function(script,require)
+-- Private Studio fixture. Built only on Play, completely absent in released servers.
+local Lab={}
+local CF,A,V,RGB=CFrame.new,CFrame.Angles,Vector3.new,Color3.fromRGB
+local deck,ink,teal,amber,white=RGB(39,53,64),RGB(24,35,46),RGB(71,195,181),RGB(237,142,71),RGB(200,213,207)
+function Lab.start()
+	local map=Instance.new("Model")
+	map.Name="ONE FRAME  |  R6 Studio Lab"
+	map.Parent=workspace
+	local function box(name,cf,size,color,solid,mat)
+		local p=Instance.new("Part")
+		p.Name=name p.Size=size p.Anchored=true p.CFrame=cf
+		p.Color=color p.Material=mat or Enum.Material.SmoothPlastic
+		p.CanCollide=solid==true p.CanQuery=solid==true p.CanTouch=false
+		p.CastShadow=solid==true p.Parent=map
+		return p
+	end
+	local function strip(x,z,w,d,color)
+		return box("Inlay",CF(x,1.018,z),V(w,.025,d),color)
+	end
+	local function mark(x,z,w,d,text,color)
+		local p=box("Mark",CF(x,1.047,z)*A(0,math.pi*.5,0),V(d,.016,w),deck)
+		local s=Instance.new("SurfaceGui")
+		s.Face=Enum.NormalId.Top s.SizingMode=Enum.SurfaceGuiSizingMode.PixelsPerStud
+		s.PixelsPerStud=36 s.Parent=p
+		local l=Instance.new("TextLabel")
+		l.Rotation=180 l.BackgroundTransparency=1 l.Size=UDim2.fromScale(1,1)
+		l.Font=Enum.Font.GothamBold l.TextScaled=true l.Text=text l.TextColor3=color
+		l.Parent=s
+	end
+	local function circle(x,z,r,col)
+		local count=40
+		for i=1,count do
+			local cf=CF(x,1.027,z)*A(0,math.pi*2*i/count,0)*CF(0,0,r)
+			box("Arc",cf,V(2*r*math.tan(math.pi/count)+.015,.02,.093),col)
+		end
+	end
+	box("Practice floor",CF(0,.49,-22),V(84,1.02,80),deck,true,Enum.Material.Concrete)
+	for i=-4,4 do strip(i*9,-22,.042,79,ink) end
+	for i=-6,1 do strip(0,i*9,83,.042,ink) end
+	strip(0,0,12.15,12.15,ink)
+	mark(0,-3.9,9,1.25,"O N E   F R A M E",white)
+	mark(0,3.78,6,.73,"R 6    /    M O T I O N",teal)
+	for _,x in {-5.5,5.5} do strip(x,0,.09,11,teal) end
+	circle(0,-20,10.1,white) circle(0,-20,9.73,teal)
+	circle(-21,-19,7.7,amber)
+	mark(0,-8.5,8.7,.93,"01     /     STRIKE",teal)
+	mark(-21,-9.76,10.8,1.03,"02     /     DEFLECT",amber)
+	mark(25,3,9,.95,"03     /     SPRINT",white)
+	mark(-13,-32,9,.96,"04     /     ASCENT",white)
+	for _,side in {-1,1} do
+		strip(11*side,-20,.078,22,ink)
+		box("Rail",CF(13*side,1.35,-42),V(.45,.72,28),ink,true)
+		for j=1,5 do
+			local x,z=side*(9+6*j),-51
+			if x>18 and x<32 then continue end
+			box("Pylon",CF(x,4.08,z),V(1.2,6.16,1.2),ink,true)
+			box("Band",CF(x,6.02,z),V(1.23,.38,1.23),side<0 and amber or teal)
+		end
+	end
+	box("Sprint track",CF(25,.49,-63),V(13,1.023,128),ink,true,Enum.Material.Asphalt)
+	for _,x in {19,31} do strip(x,-63,.144,127,teal) end
+	for n=1,12 do
+		local z=-10*n
+		strip(25,z,11.8,.083,n%5==0 and amber or white)
+		mark(29,z+1,1.81,.69,tostring(10*n),white)
+	end
+	for i=1,6 do
+		local h=i*.43
+		box("Step",CF(-13,1+h*.5,-33.5-2.28*i),V(8,h,2.28),i%2==0 and RGB(96,99,103) or RGB(112,116,121),true,Enum.Material.Rock)
+	end
+	box("Slope",CF(-22,2.1,-41)*A(math.rad(11),0,math.rad(4)),V(7,.35,14),RGB(153,111,71),true,Enum.Material.WoodPlanks)
+	local function dummy(name,x,z,scale,color)
+		local model=game.ServerStorage.OF_LabRig:Clone()
+		model.Name=name
+		model:ScaleTo(scale)
+		model["Body Colors"].TorsoColor3=color
+		model.HumanoidRootPart.Anchored=true
+		model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
+		for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
+		model:PivotTo(CF(x,1+3*scale,z)*A(0,math.pi,0))
+		model.Parent=map model:AddTag("OF_Dummy") if name~="Traverse" then model:AddTag("OF_Target") end
+		return model
+	end
+	dummy("Anchor",0,-16,1,RGB(45,122,129))
+	dummy("Counter",-21,-19,1.13,RGB(141,67,38))
+	local runner=dummy("Traverse",0,-26,.87,RGB(80,91,113))
+	local time=0
+	local conn
+	conn=game:GetService("RunService").Heartbeat:Connect(function(dt)
+		if not runner.Parent then conn:Disconnect() return end
+		time+=dt
+		local angle=time*1.32
+		runner:PivotTo(CF(7*math.sin(angle),3.61,-26)*A(0,math.pi-.58*math.cos(angle),0))
+	end)
+end
+return Lab
+end,
+["ServerStorage/PeerChecks"]=function(script,require)
+-- Synthetic multi-actor checks for the server simulation and contact broad phase.
+-- Timings exclude networking, replication, rendering, and Roblox scheduler work.
+
+return function(root)
+	local S = require(root.Simulation)
+	local P = require(root.Protocol)
+	local C = require(root.Contact)
+	local results = {}
+	local function run(name, callback)
+		local started = os.clock()
+		local ok, value = pcall(callback)
+		local row = { name=name, ok=ok, seconds=os.clock()-started }
+		if not ok then row.error=tostring(value) elseif type(value)=="table" then
+			for k,v in value do row[k]=v end
+		end
+		table.insert(results,row)
+	end
+	local V = Vector3.new
+	local function input(attack,move,yaw)
+		return {move=move or V(0,0,0),attack=attack or 0,yaw=yaw or 0,up=0,step=false,jump=false,sprint=false,fly=false}
+	end
+	local function actor(id, pos)
+		return { player={UserId=id}, s=S.new(pos,0), recv=os.clock(), seq=0,
+			stamp=os.clock(), budget=12, input=input() }
+	end
+	local function pairKey(a,b)
+		if a < b then return tostring(a).."/"..tostring(b) end
+		return tostring(b).."/"..tostring(a)
+	end
+	local function finiteVec(v)
+		return typeof(v)=="Vector3" and v.X==v.X and v.Y==v.Y and v.Z==v.Z
+			and v.Magnitude < 1e8
+	end
+	local function packet(actorRow, now, seq, i)
+		return P.accept(actorRow,now,seq,now,i)
+	end
+
+	run("mirrored crossing, hold, and disengage", function()
+		local a,b=actor(101,V(-1.4,3,0)),actor(202,V(1.4,3,0))
+		local cache={} local events,hold,final=0,0,0
+		for tick=1,240 do
+			local attackA=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Cross elseif tick==165 then S.AttackIds.Reverse else 0
+			local attackB=if tick==1 then S.AttackIds.Draw elseif tick==115 then S.AttackIds.Reverse elseif tick==165 then S.AttackIds.Cross else 0
+			S.step(a.s,input(attackA),nil)
+			S.step(b.s,input(attackB),nil)
+			cache=C.tick({a,b},cache)
+			for id,c in cache do
+				assert(id==pairKey(a.player.UserId,b.player.UserId),"unordered or incorrect pair key")
+				assert(finiteVec(c.impulse),"nonfinite impulse")
+				if c.new then events+=1 end
+				hold=math.max(hold,c.age) final=tick
+			end
+		end
+		assert(events>0 and hold>=2 and final<240,"preset swings did not contact or disengage")
+		assert(finiteVec(a.s.vel) and finiteVec(b.s.vel),"nonfinite actor velocity")
+		return {episodes=events,longest=hold,releasedAfter=final}
+	end)
+
+	run("sequence variation and respawn pair-cache isolation", function()
+		local oldA,oldB=actor(303,V(0,3,0)),actor(404,V(0,3,0))
+		local cache={ [pairKey(303,404)]={age=8,normal=V(1,0,0)} }
+		local now=os.clock()
+		for seq=1,6 do
+			local at=now+(seq-1)/60
+			assert(packet(oldA,at,seq,input(seq==1 and 1 or 0)),"valid sequence rejected")
+		end
+		local freshA,freshB=actor(505,V(0,3,0)),actor(606,V(0,3,0))
+		assert(cache[pairKey(505,606)]==nil,"respawn pair inherited previous cache")
+		local contacts=C.tick({freshA,freshB},cache)
+		for id,c in contacts do
+			assert(id==pairKey(505,606),"respawn emitted stale actor pair")
+			assert(not c.impulse or finiteVec(c.impulse),"respawn collision impulse invalid")
+		end
+		return { retainedOldPair=cache[pairKey(303,404)]~=nil }
+	end)
+
+	local function loadCase(count, dense)
+		local actors={}
+		local cols=math.ceil(math.sqrt(count))
+		for n=1,count do
+			local x=((n-1)%cols)*32
+			local z=math.floor((n-1)/cols)*32
+			if dense then x=((n-1)%4)*2; z=math.floor((n-1)/4)*2 end
+			actors[n]=actor(10000+n,V(x,3,z))
+		end
+		local cache,elapsed,distinct={}, {}, {}
+		for tick=1,120 do
+			local start=os.clock()
+			for n,a in ipairs(actors) do
+				local sway=(tick%12)*.002
+				S.step(a.s,input(tick%60==1 and S.AttackIds.Cross or 0,V(sway,0,.35)),nil)
+			end
+			local contacts=C.tick(actors,cache)
+			for id,c in contacts do
+				distinct[id]=true
+				assert(id==id:match("^%d+/%d+$"),"pair key is not ordered numeric IDs")
+				assert(not c.impulse or finiteVec(c.impulse),"nonfinite impulse")
+				assert(not c.impulse or c.impulse.Magnitude<=20.001,"impulse exceeded contact bound")
+				end
+			cache=contacts
+			elapsed[tick]=(os.clock()-start)*1000
+		end
+		table.sort(elapsed)
+		local total=0 for _,ms in elapsed do total+=ms end
+		local distinctCount=0 for _ in distinct do distinctCount+=1 end
+		return { synthetic=true, actorCount=count, ticks=120, dense=dense==true,
+			meanMilliseconds=total/#elapsed, maxMilliseconds=elapsed[#elapsed],
+			distinctPairContacts=distinctCount, contactedPairsCached=(function() local n=0 for _ in cache do n+=1 end return n end)(),
+			networkIncluded=false }
+	end
+
+	run("24 actor spatial-cell synthetic load",function() return loadCase(24,false) end)
+	run("32 actor spatial-cell synthetic load",function() return loadCase(32,false) end)
+	run("bounded dense 24 actor synthetic load",function() return loadCase(24,true) end)
+	return results
+end
+end,
+["ServerStorage/SimulationChecks"]=function(script,require)
+-- Pure, deterministic regression checks for the simulation module.
+-- Each case is isolated so one failure does not hide later results.
+local V = Vector3.new
+
+local function near(a, b, epsilon)
+	return math.abs(a - b) <= (epsilon or 1e-5)
+end
+
+local function sameVector(a, b, epsilon)
+	epsilon = epsilon or 1e-5
+	return (a - b).Magnitude <= epsilon
+end
+
+return function(S)
+	local results = { cases = {}, passed = 0, failed = 0 }
+	local function case(name, callback)
+		local started = os.clock()
+		local ok, err = pcall(callback)
+		local elapsed = os.clock() - started
+		local row = { name = name, ok = ok, seconds = elapsed }
+		if not ok then row.error = tostring(err)
+		results.failed += 1 else results.passed += 1 end
+		table.insert(results.cases, row)
+	end
+	local function fresh()
+		return S.new(V(0, 3, 0), 0)
+	end
+	local function replay()
+		local s = fresh()
+		for i = 1, 120 do
+			S.step(s, {
+				move = (i < 40 and V(0, 0, -1) or V(1, 0, 0)),
+				yaw = i < 60 and 0.2 or -0.15,
+				attack = if i % 48 == 1 then 1 + math.floor(i / 48) % S.AttackCount else 0,
+			}, nil)
+		end
+		return s
+	end
+
+	case("deterministic repeated input", function()
+		local a, b = replay(), replay()
+		assert(sameVector(a.pos, b.pos), "position diverged")
+		assert(sameVector(a.vel, b.vel), "velocity diverged")
+		assert(sameVector(a.omega, b.omega), "angular velocity diverged")
+		assert(sameVector(a.aim, b.aim), "aim diverged")
+		assert(a.active == b.active and a.burst == b.burst, "state diverged")
+	end)
+
+	case("preset swings keep bounded angular velocity", function()
+		local s=fresh()
+		S.step(s,{attack=S.AttackIds.Draw},nil)
+		for _=1,120 do S.step(s,{attack=0},nil) end
+		assert(s.weaponDrawn, "draw preset did not equip the sword")
+		for id=1,S.AttackIds.Draw-1 do
+			S.step(s,{attack=id},nil)
+			for _=1,90 do
+				S.step(s,{attack=0},nil)
+				assert(s.omega.Magnitude<=S.MaxOmega+1e-5,"swing exceeded omega limit")
+			end
+			assert(s.lastAttackId==id and s.active==1,"preset did not own the weapon")
+		end
+	end)
+
+	case("left click draws once, then starts the cross swing", function()
+		local s=fresh()
+		S.step(s,{attack=S.AttackIds.Cross},nil)
+		assert(s.lastAttackId==S.AttackIds.Draw and not s.weaponDrawn,"first click did not draw")
+		for _=1,120 do S.step(s,{attack=0},nil) end
+		assert(s.weaponDrawn,"draw did not complete")
+		S.step(s,{attack=S.AttackIds.Cross},nil)
+		assert(s.lastAttackId==S.AttackIds.Cross,"second click did not cross-swing")
+	end)
+
+	case("Light intent draws once, then starts the first combo route", function()
+		local s=fresh()
+		S.step(s,{attack=S.Intents.Light},nil)
+		assert(s.lastAttackId==S.AttackIds.Draw,"first Light did not draw")
+		for _=1,160 do S.step(s,{attack=0},nil) end
+		S.step(s,{attack=S.Intents.Light},nil)
+		assert(s.lastAttackId==S.AttackIds.Cross,"Light did not resolve to Cross")
+	end)
+
+	case("Strong intent resolves to a heavy route and a reaction cancels it", function()
+		local s=fresh()
+		S.step(s,{attack=S.AttackIds.Draw},nil)
+		for _=1,160 do S.step(s,{attack=0},nil) end
+		S.step(s,{attack=S.Intents.Strong},nil)
+		assert(s.lastAttackId~=0 and s.active==1,"Strong did not start a route")
+		S.react(s,"LightHit",0,1,1,0)
+		for _=1,3 do S.step(s,{attack=S.Intents.Light},nil) end
+		assert(S.reactionOf(s),"reaction not active")
+	end)
+
+	case("direct joint and aim fields do not steer", function()
+		local a,b=fresh(),fresh()
+		for i=1,90 do
+			local packet={move=V(0,0,-1),yaw=.2,attack=0}
+			S.step(a,packet,nil)
+			S.step(b,{move=packet.move,yaw=packet.yaw,attack=packet.attack,aim=V(2,1,1),active=4,drive=true},nil)
+		end
+		assert(sameVector(a.aim,b.aim) and a.active==1 and b.active==1, "untrusted limb fields affected the simulation")
+	end)
+
+	case("sustained flight does not spend burst", function()
+		local s = fresh()
+		s.burst=0
+		local burst = s.burst
+		for _ = 1, 180 do S.step(s, { fly = true, up = 1 }, nil) end
+		assert(s.flight == true, "flight did not remain enabled")
+		assert(s.burst >= burst and s.pos.Y>40, "flight consumed burst")
+	end)
+
+	case("vitality never heals", function()
+		local s = fresh()
+		s.vitality=42
+		local prior = s.vitality
+		for _ = 1, 300 do
+			S.step(s, { move = V(0, 0, -1), sprint = true, drive = true }, nil)
+			assert(s.vitality <= prior + 1e-6, "vitality increased")
+			prior = s.vitality
+		end
+	end)
+
+	case("jump transitions into step", function()
+		local s = fresh()
+		S.step(s, { jump = true }, nil)
+		local jumped = s.pos.Y > 3 or s.vel.Y > 0
+		S.step(s, {step=true, move=V(1,0,0)}, nil)
+		assert(jumped, "jump pulse had no effect")
+		assert(s.step == 1 and not s.ground, "step state missing after jump transition")
+	end)
+
+	case("step pulse respects cooldown", function()
+		local s = fresh()
+		S.step(s, { step = true }, nil)
+		local initial = s.step
+		local initialBurst = s.burst
+		local control=S.copy(s)
+		S.step(control, {}, nil)
+		S.step(s, { step = true }, nil)
+		assert(sameVector(s.pos, control.pos) and near(initialBurst,s.burst), "repeated pulse retriggered within cooldown")
+		assert(s.step == initial, "step state retriggered within cooldown")
+	end)
+
+	case("24 states repeated 60 Hz performance", function()
+		local states = {}
+		for i = 1, 24 do states[i] = fresh() end
+		local started = os.clock()
+		for frame = 1, 600 do
+			for i, s in ipairs(states) do
+				S.step(s, { move = V(0, 0, -1), yaw = 0.01 * (i % 5), drive = frame % 2 == 0 }, nil)
+			end
+		end
+		results.performance = {
+			states = #states,
+			framesPerState = 600,
+			steps = #states * 600,
+			seconds = os.clock() - started,
+		}
+	end)
+
+	return results
+end
+end,
+["ServerStorage/StrideChecks"]=function(script,require)
+-- Offline real pose graph. Report sagittal angles in degrees with positive toward travel.
+return function(root)
+	local R,L,S,M,C=require(root.Rig),require(root.Locomotion),require(root.Simulation),require(root.Motion),require(root.Config)
+	local results={}
+	for _,hz in {30,60,120} do
+		local model=game.ServerStorage.OF_LabRig:Clone()
+		local rig=R.new(model)
+		local s=S.new(Vector3.new(10,3,10),0)
+		local a={rig=rig,sim=s,state=M.new(),settings=table.clone(C.Settings),weapon=C.Weapon}
+		L.init(a)
+		local info={fps=hz,front=0,back=0,split=0,drift=0,peak=0,avg=0,samples=0,walk=0,height=0,under=0}
+		local dt,tick=1/hz,0
+		local function pitch(k)
+			local cf=rig.goals[k]
+			return math.deg(math.atan2(cf.UpVector.Z,cf.UpVector.Y))
+		end
+		for f=1,hz*4 do
+			local t=f*dt
+			while tick<math.floor(t*60+.0001) do
+				tick+=1
+				S.step(s,{move=tick<193 and -Vector3.zAxis or Vector3.zero,sprint=tick>=60},nil)
+			end
+			a.frame=S.root(s)+s.vel*(t-tick/60)
+			L.update(a,dt,t)
+			local right,left=pitch("RF"),pitch("LF")
+			info.drift=math.max(info.drift,a.drift)
+			if t>.3 and t<.95 then info.walk=math.max(info.walk,math.abs(right-left)) end
+			if t>1.5 and t<3.16 then
+				info.front=math.max(info.front,right,left)
+				info.back=math.min(info.back,right,left)
+				info.split=math.max(info.split,math.abs(right-left))
+				info.avg+=math.abs(right-left) info.samples+=1
+				info.peak=math.max(info.peak,rig.peakRate)
+				for _,k in {"RF","LF"} do
+					local cf=rig.goals[k]
+					local clearance=cf.Y-cf.UpVector.Y-.5*(math.abs(cf.RightVector.Y)+math.abs(cf.LookVector.Y))
+					info.under=math.min(info.under,clearance) info.height=math.max(info.height,clearance)
+				end
+			end
+		end
+		info.avg/=info.samples
+		info.braked=a.mode=="Idle" and a.planted==2
+		info.finish=s.pos.Z
+		rig:destroy() model:Destroy()
+		table.insert(results,info)
+	end
+	return results
+end
+end,
+["ServerStorage/TerrainChecks"]=function(script,require)
+-- Run in Studio's server during Play. Read-only world probes.
+return function()
+	local S=require(game.ReplicatedStorage.OneFrame.Simulation)
+	local v=Vector3.new
+	local tests={}
+	local function check(name,initial,dir,frames,expected)
+		local s=S.new(initial,0)
+		local p=RaycastParams.new()
+		p.RespectCanCollide=true
+		local minY,maxY=initial.Y,initial.Y
+		local peak=0
+		for i=1,frames do
+			S.step(s,{move=dir},p)
+			minY=math.min(minY,s.pos.Y) maxY=math.max(maxY,s.pos.Y)
+			if s.unembed then assert(s.linear.Magnitude==0,"correction generated momentum") end
+			peak=math.max(peak,s.correction.Magnitude)
+		end
+		local ok=expected(s,minY,maxY)
+		tests[name]={ok=ok,finish=s.pos,minY=minY,maxY=maxY,correction=peak}
+	end
+	check("railOverlap",v(-13,4,-30),-Vector3.zAxis,110,function(s,lo,hi) return lo>=3.98 and hi>6 end)
+	check("railApproach",v(-10,4,-30),-Vector3.xAxis,55,function(s,lo,hi) return s.pos.X> -12.78 and lo>3.98 and hi<4.1 end)
+	check("stairs",v(-11.3,4,-32),-Vector3.zAxis,102,function(s,lo,hi) return lo>3.98 and hi>6.5 end)
+	check("ramp",v(-22,4,-31),-Vector3.zAxis,80,function(s,lo,hi) return lo>3.98 and hi>5 end)
+	return tests
+end
+end,
+["ServerStorage/World/Builder"]=function(script,require)
+-- ONE FRAME | World builder (server). Turns World/Layout data into Terrain + Parts.
+-- Unverified in Studio (no Roblox runtime was available when this was written): see docs/KNOWN_LIMITATIONS.md.
+-- Design rules: every placement comes from Layout (no random scatter here); structures are anchored,
+-- non-colliding where decorative; only a limited number of PointLights exist; nothing glows except
+-- small deliberate accents (lantern fire boxes, arena sigil, anomaly shards).
+local Tags=game:GetService("CollectionService")
+local Lighting=game:GetService("Lighting")
+local RS=game:GetService("ReplicatedStorage")
+local SS=game:GetService("ServerStorage")
+local L=require(RS.OneFrame.World.Layout)
+local B={}
+local V,CF,A=Vector3.new,CFrame.new,CFrame.Angles
+local RGB=Color3.fromRGB
+local M=Enum.Material
+local C={
+	stone=RGB(58,56,68), stoneDark=RGB(36,34,46), moss=RGB(44,58,52), wood=RGB(40,26,30), woodLight=RGB(74,50,44),
+	verm=RGB(122,30,42), roof=RGB(30,32,50), gold=RGB(170,138,80), paper=RGB(190,180,170), bamboo=RGB(52,76,60),
+	bambooLeaf=RGB(58,92,70), trunk=RGB(40,28,34), sakura=RGB(168,100,134), sakuraPale=RGB(206,150,170),
+	crimson=RGB(138,22,44), violet=RGB(104,52,176), fire=RGB(214,140,70),
+	pine=RGB(46,78,52), leaf=RGB(64,96,58), maple=RGB(178,60,48),
+}
+
+local CFG
+pcall(function() CFG=require(RS.OneFrame.Config) end)
+local PARTICLE_BUDGET=math.clamp((CFG and CFG.ParticleRate) or 120,40,220)
+local LIGHT_MAX=26
+local emitters=0
+local lit=0
+local vegN=0
+local function addLight(parent,range,brightness,color)
+	if lit>=LIGHT_MAX then return nil end
+	local l=Instance.new("PointLight") l.Range=range l.Brightness=brightness l.Color=color l.Shadows=false l.Parent=parent
+	lit+=1
+	return l
+end
+local function petals(parent,color,rate)
+	if emitters>=PARTICLE_BUDGET then return end
+	emitters+=1
+	local a=Instance.new("Attachment") a.Parent=parent
+	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/sparkles_main.dds"
+	e.Rate=rate e.Lifetime=NumberRange.new(4,7) e.Speed=NumberRange.new(.5,1.5) e.SpreadAngle=Vector2.new(180,180)
+	e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,.35),NumberSequenceKeypoint.new(1,.2)})
+	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.2),NumberSequenceKeypoint.new(.8,.4),NumberSequenceKeypoint.new(1,1)})
+	e.Color=ColorSequence.new(color) e.LightEmission=.15 e.Drag=1.5 e.Acceleration=Vector3.new(0,-1.2,0)
+	e.RotSpeed=NumberRange.new(-60,60) e.Rotation=NumberRange.new(0,360) e.LockedToPart=false e.Parent=a
+	return e
+end
+
+local root -- Folder in workspace
+local function folder(name,parent)
+	local f=Instance.new("Folder") f.Name=name f.Parent=parent or root return f
+end
+local function part(parent,name,size,cf,color,mat,o)
+	local p=Instance.new("Part")
+	p.Name=name p.Size=size p.CFrame=cf p.Color=color p.Material=mat or M.Slate
+	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=false p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	if o then
+		if o.shape then p.Shape=o.shape end
+		if o.transparency then p.Transparency=o.transparency end
+		if o.noShadow then p.CastShadow=false end
+		if o.collide~=nil then p.CanCollide=o.collide end
+		if o.tag then Tags:AddTag(p,o.tag) end
+	end
+	p.CanQuery=p.CanCollide
+	p.Parent=parent
+	return p
+end
+local function cyl(parent,name,h,d,cf,color,mat,o)
+	o=o or {} o.shape=Enum.PartType.Cylinder
+	-- Roblox cylinders run along X; rotate so the axis is vertical
+	return part(parent,name,V(h,d,d),cf*A(0,0,math.pi/2),color,mat,o)
+end
+local function ground(x,z) return L.height(x,z) end
+local function yield(n,every,counter) counter.n+=1 if counter.n%every==0 then task.wait() end end
+
+-- ===== Lighting / sky =====
+function B.lighting()
+	Lighting.ClockTime=21.4 Lighting.Brightness=1.1 Lighting.GeographicLatitude=35
+	Lighting.Ambient=RGB(38,30,62) Lighting.OutdoorAmbient=RGB(46,38,76)
+	Lighting.ColorShift_Top=RGB(70,50,120) Lighting.EnvironmentDiffuseScale=.5 Lighting.EnvironmentSpecularScale=.4
+	Lighting.GlobalShadows=true Lighting.ShadowSoftness=.25
+	for _,c in Lighting:GetChildren() do if c:IsA("Atmosphere") then c:Destroy() end end
+	local a=Instance.new("Atmosphere")
+	a.Name="OF_Atmosphere" a.Density=.34 a.Offset=.25 a.Color=RGB(52,38,84) a.Decay=RGB(22,16,40) a.Glare=0 a.Haze=2.2
+	a.Parent=Lighting
+	-- Grade/Bloom/DOF/SunRays are owned client-side by World/Atmosphere (quality-scaled). Server sets only
+	-- base light + atmosphere + sky here, so we never double-apply post effects.
+	for _,n in {"OF_CC","OF_Bloom","OF_DOF"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+	local sky=Lighting:FindFirstChild("OF_Sky") or Instance.new("Sky") sky.Name="OF_Sky"
+	sky.SkyboxBk="rbxasset://textures/sky/sky51_bk.tex" sky.SkyboxDn="rbxasset://textures/sky/sky51_dn.tex"
+	sky.SkyboxFt="rbxasset://textures/sky/sky51_ft.tex" sky.SkyboxLf="rbxasset://textures/sky/sky51_lf.tex"
+	sky.SkyboxRt="rbxasset://textures/sky/sky51_rt.tex" sky.SkyboxUp="rbxasset://textures/sky/sky51_up.tex"
+	sky.StarCount=3000 sky.SunAngularSize=11 sky.MoonAngularSize=14 sky.Parent=Lighting
+end
+
+-- ===== Terrain =====
+local function moisture(x,z) return math.noise(x/110+3.7,z/110,L.Seed*.001+5) end
+local function columnMaterial(x,z,h,top)
+	if top.road then return M.Cobblestone end
+	if top.river then return M.Mud end
+	if h>115 then return M.Snow end
+	if h>45 or top.slope>.75 then return M.Rock end
+	if top.near and h<L.BaseY+3 then return M.Sand end          -- gravel banks beside water
+	if top.slope>.5 and h>14 then return M.Slate end            -- scree at cliff feet
+	if h>22 then return M.Slate end
+	local zn=top.zone
+	if zn=="Sanctuary" then return M.Slate elseif zn=="Arena" or zn=="Ruins" then return M.Basalt
+	elseif zn=="Village" or zn=="Paddies" then return M.Ground end
+	if moisture(x,z)>.12 then return M.LeafyGrass end           -- lush forest floor
+	return M.Grass                                              -- drier grassland
+end
+function B.terrain(progress)
+	local T=workspace.Terrain
+	T:Clear()
+	T.WaterColor=RGB(38,52,74) T.WaterTransparency=.55 T.WaterReflectance=.6 T.WaterWaveSize=.12 T.WaterWaveSpeed=6
+	local half=L.Half
+	local bottom=-24
+	local c={n=0}
+	local fine=L.StepFine or 2
+	local fr=L.FineRadius or 0
+	local ok,cfg=pcall(function() return require(game:GetService("ReplicatedStorage").OneFrame.Config).World end)
+	cfg=ok and cfg or {}
+	if cfg.TerrainFine==false then fr=0 end
+	local function column(x,z,step)
+		local h=L.height(x,z)
+		local rd=L.riverDist(x,z)
+		local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
+		for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
+		local mat=columnMaterial(x,z,h,top)
+		local height=h-bottom
+		local cap=math.min(4,height)
+		local sub=mat
+		if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
+		if height>cap+.5 then T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub) end
+		T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
+		if rd<0 and h<L.BaseY-1 then
+			T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
+		end
+		if L.lakeDist(x,z)<0 and h<L.BaseY-1 then
+			T:FillBlock(CF(x,(L.BaseY-.5+h)*.5,z),V(step,math.max(1,L.BaseY-.5-h),step),M.Water)
+		end
+		yield(1,260,c)
+	end
+	local coarse=L.Step
+	for x=-half+coarse*.5,half,coarse do
+		for z=-half+coarse*.5,half,coarse do
+			if fr<=0 or math.abs(x)>fr or math.abs(z)>fr then column(x,z,coarse) end
+		end
+		if progress then progress(x) end
+	end
+	if fr>0 then
+		for x=-fr+fine*.5,fr,fine do
+			for z=-fr+fine*.5,fr,fine do column(x,z,fine) end
+			if progress then progress(x) end
+		end
+	end
+end
+
+-- ===== Structures =====
+local function torii(f,o)
+	local s=o.scale or 1
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Torii" m.Parent=f
+	local w,h=7.5*s,11*s
+	for _,sd in {-1,1} do
+		cyl(m,"Pillar",h,1.35*s,CF(o.x+sd*w*.5,y+h*.5,o.z),C.verm,M.WoodPlanks)
+		cyl(m,"Base",.9*s,1.8*s,CF(o.x+sd*w*.5,y+.45*s,o.z),C.stoneDark,M.Slate)
+	end
+	part(m,"Nuki",V(w+1.6*s,.9*s,.9*s),CF(o.x,y+h*.78,o.z),C.verm,M.WoodPlanks)
+	part(m,"Kasagi",V(w+5*s,1.2*s,1.5*s),CF(o.x,y+h+.5*s,o.z),C.wood,M.Wood)
+	for _,sd in {-1,1} do -- upturned tips
+		part(m,"Tip",V(2.2*s,1.1*s,1.4*s),CF(o.x+sd*(w*.5+2.6*s),y+h+.95*s,o.z)*A(0,0,-sd*.22),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Shimaki",V(w+5.4*s,.5*s,1.8*s),CF(o.x,y+h+1.3*s,o.z),C.roof,M.Slate,{decor=true})
+	-- gold fittings: restrained
+	for _,sd in {-1,1} do part(m,"Fitting",V(.5*s,.5*s,1.45*s),CF(o.x+sd*w*.5,y+h*.78,o.z),C.gold,M.Metal,{decor=true}) end
+end
+local function lantern(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Lantern" m.Parent=f
+	part(m,"Base",V(1.6,.6,1.6),CF(o.x,y+.3,o.z),C.stoneDark,M.Slate)
+	part(m,"Post",V(.8,3,.8),CF(o.x,y+2.1,o.z),C.stone,M.Slate)
+	part(m,"Box",V(1.5,1.4,1.5),CF(o.x,y+4.3,o.z),C.stoneDark,M.Slate)
+	local fire=part(m,"Flame",V(.9,.9,.9),CF(o.x,y+4.3,o.z),C.fire,o.lit and M.Neon or M.Slate,{decor=true,noShadow=true})
+	if o.lit then
+		fire.Transparency=.15
+		addLight(fire,16,.9,RGB(230,150,90))
+	else fire.Color=C.stoneDark end
+	part(m,"Cap",V(2.3,.5,2.3),CF(o.x,y+5.25,o.z),C.roof,M.Slate)
+	part(m,"Finial",V(.7,.7,.7),CF(o.x,y+5.75,o.z),C.stone,M.Slate,{decor=true})
+end
+local function gableRoof(m,cf,w,d,baseY,rh,col)
+	-- curved East-Asian profile: steep upper slope easing to a shallow, upturned eave (2 segments/side)
+	local over=2.8
+	local span=d+over*2
+	local half=span*.5
+	local W=w+over*2
+	local split=.55
+	local upY=rh*.72
+	local loY=rh*.28
+	local upZ=half*split
+	local loZ=half*(1-split)
+	for _,sd in {-1,1} do
+		local upPitch=math.atan2(upY,upZ)
+		local upLen=math.sqrt(upY*upY+upZ*upZ)+.4
+		part(m,"RoofUp",V(W,.8,upLen),cf*CF(0,baseY+rh-upY*.5,sd*upZ*.5)*A(sd*upPitch,0,0),col or C.roof,M.Slate)
+		local loPitch=math.atan2(loY,loZ)*.6
+		local loLen=math.sqrt(loY*loY+loZ*loZ)+.5
+		part(m,"RoofLo",V(W,.8,loLen),cf*CF(0,baseY+loY*.5,sd*(upZ+loZ*.5))*A(sd*loPitch,0,0),col or C.roof,M.Slate)
+		part(m,"Eave",V(W,.5,1.9),cf*CF(0,baseY+.1,sd*(half+.6))*A(-sd*.34,0,0),C.roof,M.Slate,{decor=true})
+		part(m,"Bracket",V(W,.4,.5),cf*CF(0,baseY-.35,sd*(half-.2)),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Ridge",V(W+.8,.8,1.3),cf*CF(0,baseY+rh+.3,0),C.stoneDark,M.Slate,{decor=true})
+	for _,sd in {-1,1} do part(m,"RidgeCap",V(1.4,1.6,1.4),cf*CF(sd*(w*.5+over),baseY+rh+.5,0),C.gold,M.Metal,{decor=true}) end
+end
+local function hipRoof(m,cf,w,rh,col)
+	-- four pitched faces + upturned corners for square pagoda tiers
+	local over=2.2
+	local half=w*.5+over
+	local pitch=math.atan2(rh,half)
+	local len=math.sqrt(rh*rh+half*half)+.4
+	for _,sd in {-1,1} do
+		part(m,"HipZ",V(w+over*2,.7,len),cf*CF(0,rh*.5,sd*half*.5)*A(sd*pitch,0,0),col or C.roof,M.Slate)
+		part(m,"HipX",V(len,.7,w+over*2),cf*CF(sd*half*.5,rh*.5,0)*A(0,0,-sd*pitch),col or C.roof,M.Slate)
+	end
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		part(m,"Horn",V(1.3,.6,1.3),cf*CF(sx*half,rh*.15,sz*half)*A(0,0,-sx*.3),C.roof,M.Slate,{decor=true})
+	end end
+end
+local function shrine(f,o,sanct)
+	local x,z=o.x,o.z
+	local y=ground(x,z)
+	local m=Instance.new("Model") m.Name="ShrineHall" m.Parent=f
+	for i=1,4 do part(m,"Step",V(o.w-2+ (4-i)*1.5,.6,2),CF(x,y+.3*i,z-o.d*.5-6+i*1.6),C.stone,M.Slate) end
+	part(m,"Platform",V(o.w+3,2.4,o.d+3),CF(x,y+1.2,z),C.stoneDark,M.Slate)
+	local top=y+2.4
+	for i=-2,2 do for _,sd in {-1,1} do
+		cyl(m,"Pillar",8,1.1,CF(x+i*(o.w*.5-1)*.5,top+4,z+sd*(o.d*.5-1)),C.verm,M.WoodPlanks)
+	end end
+	part(m,"BackWall",V(o.w-2,8,.8),CF(x,top+4,z+o.d*.5-1),C.wood,M.Wood)
+	part(m,"SideWallL",V(.8,8,o.d-2),CF(x-o.w*.5+1,top+4,z),C.wood,M.Wood)
+	part(m,"SideWallR",V(.8,8,o.d-2),CF(x+o.w*.5-1,top+4,z),C.wood,M.Wood)
+	part(m,"Beam",V(o.w+1,1,o.d+1),CF(x,top+8.5,z),C.wood,M.Wood)
+	gableRoof(m,CF(x,top,z),o.w,o.d,9,3.6)
+	-- offering box and a single warm accent
+	part(m,"Offering",V(5,1.4,2.2),CF(x,top+.7,z-o.d*.5+2.5),C.woodLight,M.Wood)
+	local lamp=part(m,"HallLamp",V(1,1,1),CF(x,top+5,z-o.d*.5+2),C.fire,M.Neon,{decor=true,noShadow=true})
+	addLight(lamp,26,1.1,RGB(220,140,90))
+	-- sanctuary courtyard paving
+	for i=-3,3 do for j=-3,3 do
+		if (i+j)%2==0 then part(f,"Flag",V(9,.12,9),CF(sanct.x+i*10,ground(sanct.x+i*10,sanct.z+j*9)+.06,sanct.z-8+j*9),C.stone,M.Slate,{decor=true,noShadow=true}) end
+	end end
+end
+local function pagoda(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="TemplePagoda" m.Parent=f
+	part(m,"Plinth",V(40,2.5,34),CF(o.x,y+1.25,o.z),C.stoneDark,M.Slate)
+	for i=1,5 do part(m,"Stair",V(14,.8,2.2),CF(o.x,y+.4*i,o.z-17-(5-i)*2.2+4.4),C.stone,M.Slate) end
+	local base=y+2.5
+	local w=18
+	for t=1,4 do
+		local h=7
+		part(m,"Tier"..t,V(w,h,w),CF(o.x,base+h*.5,o.z),t%2==0 and C.wood or C.verm,M.WoodPlanks)
+		hipRoof(m,CF(o.x,base+h,o.z),w+2,2.6)
+		base+=h+1.6 w-=3
+	end
+	cyl(m,"Spire",9,.7,CF(o.x,base+4.5,o.z),C.gold,M.Metal,{decor=true})
+	for i=1,3 do cyl(m,"Ring",.35,2.4-i*.5,CF(o.x,base+1.5+i*1.9,o.z),C.gold,M.Metal,{decor=true}) end
+	local lamp=part(m,"Beacon",V(1.2,1.2,1.2),CF(o.x,base+10,o.z),C.crimson,M.Neon,{decor=true,noShadow=true})
+	addLight(lamp,40,1.2,RGB(200,50,70))
+end
+local function house(f,h)
+	local y=ground(h.x,h.z)
+	local m=Instance.new("Model") m.Name="House" m.Parent=f
+	local cf=CF(h.x,y,h.z)*A(0,h.yaw,0)
+	local function p(name,size,off,color,mat,o) return part(m,name,size,cf*CF(off),color,mat,o) end
+	p("Foundation",V(h.w+1.4,1.4,h.d+1.4),V(0,.7,0),C.stoneDark,M.Slate)
+	p("Veranda",V(h.w+2.4,.5,2.4),V(0,1.5,-h.d*.5-1.2),C.woodLight,M.WoodPlanks)
+	for _,sx in {-1,1} do p("VerandaPost",V(.4,3,.4),V(sx*(h.w*.5+1),3,-h.d*.5-2.2),C.wood,M.Wood,{decor=true}) end
+	p("Walls",V(h.w,6,h.d),V(0,4.4,0),C.paper,M.Fabric)
+	for _,sx in {-1,1} do for _,sz in {-1,1} do p("Post",V(.7,6.4,.7),V(sx*h.w*.5,4.4,sz*h.d*.5),C.wood,M.Wood) end end
+	p("BandLo",V(h.w+.2,.5,h.d+.2),V(0,2.2,0),C.wood,M.Wood,{decor=true})
+	p("BandHi",V(h.w+.2,.5,h.d+.2),V(0,6.8,0),C.wood,M.Wood,{decor=true})
+	for _,sx in {-1,1} do
+		p("Shoji",V(.25,3,h.d*.55),V(sx*(h.w*.5+.12),4.6,0),C.paper,M.SmoothPlastic,{decor=true,noShadow=true})
+		for k=-1,1 do p("Mullion",V(.3,3,.12),V(sx*(h.w*.5+.14),4.6,k*h.d*.18),C.wood,M.Wood,{decor=true}) end
+		p("MullionH",V(.3,.12,h.d*.55),V(sx*(h.w*.5+.14),4.6,0),C.wood,M.Wood,{decor=true})
+	end
+	p("Step1",V(3.4,.5,1.4),V(0,.25,-h.d*.5-2.6),C.stone,M.Slate)
+	p("Step2",V(3,.5,1.2),V(0,.75,-h.d*.5-1.9),C.stone,M.Slate)
+	p("DoorFrame",V(3.2,4.8,.4),V(0,3.8,-h.d*.5-.05),C.wood,M.Wood,{decor=true})
+	p("Door",V(2.4,4.2,.25),V(0,3.5,-h.d*.5-.2),C.woodLight,M.Wood,{decor=true})
+	p("Noren",V(2.8,1.2,.1),V(0,5.6,-h.d*.5-.3),C.verm,M.Fabric,{decor=true,noShadow=true})
+	gableRoof(m,cf,h.w,h.d,7.8,3)
+end
+local function pillar(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="RuinPillar" m.Parent=f
+	cyl(m,"Shaft",o.h,2.4,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,o.lean*.6),C.stone,M.Slate)
+	part(m,"Base",V(3.4,.9,3.4),CF(o.x,y+.45,o.z),C.stoneDark,M.Slate)
+	if o.broken then
+		part(m,"Fallen",V(o.h*.45,2.2,2.2),CF(o.x+3,y+1.1,o.z+2)*A(0,.9,.15),C.stone,M.Slate,{decor=true})
+	else
+		part(m,"Capital",V(3.6,.9,3.6),CF(o.x,y+o.h+.2,o.z)*A(o.lean,0,o.lean*.6),C.stoneDark,M.Slate)
+	end
+end
+local function bamboo(f,o,counter)
+	local y=ground(o.x,o.z)
+	local s=cyl(f,"Bamboo",o.h,.55,CF(o.x,y+o.h*.5,o.z)*A(o.lean,0,-o.lean*.7),C.bamboo,M.Wood,{decor=true,noShadow=true,tag="OF_Sway"})
+	s.CanCollide=false
+	counter.n+=1
+	if counter.n%3==0 then
+		local lf=part(f,"Leaves",V(5,2.2,5),CF(o.x,y+o.h-1,o.z)*A(o.lean,0,-o.lean*.7),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+		lf.Size=V(5,2.2,5)
+	end
+end
+local function sakura(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Sakura" m.Parent=f
+	cyl(m,"Trunk",9*s,1.5*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.08),C.trunk,M.Wood)
+	for i,off in {V(0,0,0),V(3,-1,1.5),V(-3,-.5,-1.5),V(.5,1.5,-3),V(-1,.8,3)} do
+		part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(10+off.Y)*s,o.z+off.Z*s),i%2==0 and C.sakura or C.sakuraPale,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+	end
+	return m
+end
+local function bridge(f)
+	for _,b in L.Bridges do
+	local m=Instance.new("Model") m.Name="ArchBridge" m.Parent=f
+	local n=10
+	local seg=b.length/n
+	for i=1,n do
+		local t0=(i-.5)/n
+		local y=2.8+3.4*(1-(2*t0-1)^2)
+		local t1=(i)/n local t2=(i-1)/n
+		local y1=2.8+3.4*(1-(2*t1-1)^2) local y2=2.8+3.4*(1-(2*t2-1)^2)
+		local z=b.z-b.length*.5+(i-.5)*seg
+		local ang=math.atan2(y1-y2,seg)
+		local cf=CF(b.x,y,z)*A(-ang,0,0)
+		part(m,"Deck",V(b.width,.7,seg+.3),cf,C.woodLight,M.WoodPlanks)
+		for _,sd in {-1,1} do
+			part(m,"Rail",V(.35,.35,seg+.3),cf*CF(sd*(b.width*.5-.2),1.9,0),C.verm,M.WoodPlanks,{decor=true})
+			if i%2==1 then part(m,"Post",V(.6,2.4,.6),cf*CF(sd*(b.width*.5-.2),1.2,0),C.verm,M.WoodPlanks,{decor=true}) end
+		end
+		if i==3 or i==8 then for _,sd in {-1,1} do part(m,"Pier",V(1.8,9,1.8),CF(b.x+sd*(b.width*.5-.6),y-4.5,z),C.stoneDark,M.Slate) end end
+	end
+	end
+end
+local function waterfall(f)
+	local wf=L.World and L.World.waterfall
+	local x,z=-236,176
+	local top=math.min(L.height(x,z),70)
+	local m=Instance.new("Model") m.Name="Waterfall" m.Parent=f
+	local tiers=3
+	local drop=(top+2)/tiers
+	for i=1,tiers do
+		local ty=top+2-drop*i
+		local w=10-i*1.5
+		local sheet=part(m,"Sheet"..i,V(w,drop+1.5,1.4),CF(x+1.5+i*.6,ty+drop*.5,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.5})
+		local ledge=part(m,"Ledge"..i,V(w+1.5,1.2,3),CF(x+1.5+i*.6,ty,z),C.stoneDark,M.Rock,{decor=true})
+		local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(drop+1.5)*.5,0)
+		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=10 e.Lifetime=NumberRange.new(1.6,3)
+		e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(55,55) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,9)})
+		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.72),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
+	end
+	local pool=cyl(m,"PlungePool",.6,18,CF(x+2.5,ground(x+2.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
+	pool.CanQuery=false pool.CanTouch=false
+end
+local function anomaly(f,o)
+	local m=Instance.new("Model") m.Name="Anomaly_"..o.kind m.Parent=f
+	local y0=ground(o.x,o.z)+o.y
+	for i=1,o.n do
+		local a=i/o.n*math.pi*2
+		local s=part(m,"Shard",V(.9,3.8+(i%3),.9),CF(o.x+math.cos(a)*o.r,y0+(i%3)*1.2,o.z+math.sin(a)*o.r)*A(.3*i,a,.2),(i%2==0) and C.violet or C.crimson,M.Glass,{decor=true,noShadow=true,transparency=.2,tag="OF_Float"})
+		s:SetAttribute("cx",o.x) s:SetAttribute("cy",y0) s:SetAttribute("cz",o.z) s:SetAttribute("r",o.r) s:SetAttribute("a",a) s:SetAttribute("k",(i%3)+1)
+	end
+end
+local function arena(f)
+	local zn=L.Zones[4]
+	local m=Instance.new("Model") m.Name="RuinedArena" m.Parent=f
+	local y=ground(zn.x,zn.z)
+	cyl(m,"Floor",1.6,60,CF(zn.x,y+.8,zn.z),C.stoneDark,M.Basalt)
+	for i,r in {26,18,10} do
+		cyl(m,"Ring",.12,r*2,CF(zn.x,y+1.66+i*.01,zn.z),i==2 and C.crimson or C.stone,i==2 and M.Neon or M.Slate,{decor=true,noShadow=true})
+	end
+	cyl(m,"Sigil",.14,5,CF(zn.x,y+1.7,zn.z),C.crimson,M.Neon,{decor=true,noShadow=true}).Transparency=.35
+	for i=1,4 do part(m,"Step",V(10,.5,2),CF(zn.x,y+.3,zn.z-30-i*1.2+1.2)*A(0,0,0),C.stone,M.Slate) end
+end
+local function prop(f,o)
+	local y=ground(o.x,o.z)
+	local p
+	if o.kind=="Urn" then
+		p=cyl(f,"Urn",2.6,1.9,CF(o.x,y+1.3,o.z),C.stoneDark,M.Slate,{tag="OF_Destructible"})
+		p:SetAttribute("Hp",1)
+	else
+		p=part(f,"Crate",V(2.6,2.6,2.6),CF(o.x,y+1.3,o.z)*A(0,o.yaw,0),C.woodLight,M.WoodPlanks,{tag="OF_Destructible"})
+		p:SetAttribute("Hp",2)
+	end
+end
+local function dummy(f,d)
+	local rig=SS:FindFirstChild("OF_LabRig")
+	if not rig then return end
+	local model=rig:Clone()
+	model.Name=d.name
+	model.HumanoidRootPart.Anchored=true
+	model.Humanoid.DisplayDistanceType=Enum.HumanoidDisplayDistanceType.None
+	for _,p in model:GetChildren() do if p:IsA("BasePart") then p.CanCollide=false end end
+	local y=ground(d.x,d.z)+1.6
+	model:PivotTo(CF(V(d.x,y+3,d.z),V(d.faceX,y+3,d.faceZ)))
+	model.Parent=f
+	model:AddTag("OF_Dummy") model:AddTag("OF_Target")
+end
+
+local function ricePaddy(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="RicePaddy" m.Parent=f
+	local cf=CF(o.x,y,o.z)*A(0,o.yaw,0)
+	part(m,"Berm",V(o.w+1.2,.8,o.d+1.2),cf*CF(0,.4,0),C.moss,M.Ground)
+	local w=part(m,"Water",V(o.w,.3,o.d),cf*CF(0,.78,0),RGB(70,96,110),M.SmoothPlastic,{decor=true,transparency=.35,noShadow=true})
+	w.CanQuery=false w.CanTouch=false
+	local rows=math.floor(o.d/2.2)
+	for i=1,rows do
+		part(m,"Shoots",V(o.w-1,.9,.5),cf*CF(0,1.2,-o.d*.5+i*2.2-1.1),C.bambooLeaf,M.Grass,{decor=true,noShadow=true})
+	end
+end
+local function pond(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Pond" m.Parent=f
+	cyl(m,"Bed",1.2,o.r*2,CF(o.x,y-.4,o.z),C.stoneDark,M.Mud)
+	local water=cyl(m,"Water",.4,o.r*2-1,CF(o.x,y+.1,o.z),RGB(64,90,108),M.SmoothPlastic,{decor=true,transparency=.3,noShadow=true})
+	water.CanQuery=false water.CanTouch=false
+	for i=1,12 do local a=i/12*6.283 part(m,"Rim",V(2,1,1.6),CF(o.x+math.cos(a)*o.r,y+.3,o.z+math.sin(a)*o.r)*A(0,a,0),C.stone,M.Rock,{decor=true}) end
+	if emitters<PARTICLE_BUDGET then
+		emitters+=1
+		local a=Instance.new("Attachment") a.Parent=water
+		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=5 e.Lifetime=NumberRange.new(3,5)
+		e.Speed=NumberRange.new(.2,.6) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,7)})
+		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.8),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(150,160,190)) e.LightEmission=.05 e.Parent=a
+	end
+end
+local function stoneStairs(f,o)
+	local m=Instance.new("Model") m.Name="StoneStairs" m.Parent=f
+	for i=1,o.steps do
+		local t=(i-.5)/o.steps
+		local y=o.y0+(o.y1-o.y0)*t
+		part(m,"Step",V(10,.7,2.2),CF(o.x,y+.35,o.z+(i-o.steps*.5)*2.0*o.dir),C.stone,M.Slate)
+	end
+end
+local function mapleTree(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Maple" m.Parent=f
+	cyl(m,"Trunk",8*s,1.3*s,CF(o.x,y+4*s,o.z)*A(.04,0,.06),C.trunk,M.Wood)
+	for i,off in {V(0,0,0),V(2.6,-.6,1.2),V(-2.6,-.3,-1.2),V(.4,1.2,-2.4)} do
+		part(m,"Canopy",V(6.5*s,3.8*s,6.5*s),CF(o.x+off.X*s,y+(9+off.Y)*s,o.z+off.Z*s),i%2==0 and C.maple or C.crimson,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+	end
+	return m
+end
+local function forestTree(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	local m=Instance.new("Model") m.Name="Forest_"..o.kind m.Parent=f
+	if o.kind=="pine" then
+		cyl(m,"Trunk",12*s,1.1*s,CF(o.x,y+6*s,o.z),C.trunk,M.Wood)
+		for i=1,3 do
+			local r=(4.5-i*1.1)*s
+			part(m,"Tier",V(r*2,3*s,r*2),CF(o.x,y+(7+i*2.6)*s,o.z),C.pine,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+		end
+	else
+		local col=if o.kind=="maple" then C.maple else C.leaf
+		cyl(m,"Trunk",9*s,1.3*s,CF(o.x,y+4.5*s,o.z)*A(.05,0,.07),C.trunk,M.Wood)
+		for i,off in {V(0,0,0),V(2.8,-.5,1.4),V(-2.8,-.4,-1.4),V(.5,1.3,-2.6)} do
+			part(m,"Canopy",V(7*s,4.2*s,7*s),CF(o.x+off.X*s,y+(9.5+off.Y)*s,o.z+off.Z*s),col,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"}).Transparency=.05
+		end
+	end
+	return m
+end
+local function well(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="Well" m.Parent=f
+	cyl(m,"Ring",2,4,CF(o.x,y+1,o.z),C.stone,M.Slate)
+	cyl(m,"Water",.2,3,CF(o.x,y+1.6,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
+	for _,sd in {-1,1} do part(m,"Post",V(.5,4,.5),CF(o.x+sd*1.8,y+3,o.z),C.wood,M.Wood) end
+	part(m,"Beam",V(4.4,.5,.6),CF(o.x,y+5,o.z),C.wood,M.Wood)
+	gableRoof(m,CF(o.x,y+5,o.z),4.4,3,0,1.4)
+end
+local function groundcover(f,o)
+	local y=ground(o.x,o.z)
+	local s=o.s
+	if o.kind=="fern" then
+		for i=1,3 do local a=i/3*6.283 part(f,"Fern",V(1.6*s,.5*s,.5*s),CF(o.x+math.cos(a)*.6*s,y+.3*s,o.z+math.sin(a)*.6*s)*A(0,a,.3),C.bambooLeaf,M.Grass,{decor=true,noShadow=true}) end
+	elseif o.kind=="tuft" then
+		part(f,"Tuft",V(1.4*s,.9*s,1.4*s),CF(o.x,y+.4*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball})
+	elseif o.kind=="scree" then
+		for i=1,3 do part(f,"Scree",V(.9*s,.6*s,.8*s),CF(o.x+(i-2)*.7*s,y+.3*s,o.z+(i%2)*.5*s)*A(.2,i,.1),C.stone,M.Rock,{decor=true}) end
+	else
+		part(f,"Bush",V(2.2*s,1.4*s,2.2*s),CF(o.x,y+.7*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+	end
+end
+local function fallenLog(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="FallenLog" m.Parent=f
+	local p=Instance.new("Part") p.Name="Log" p.Shape=Enum.PartType.Cylinder p.Size=V(o.len,1.1,1.1)
+	p.Anchored=true p.Color=C.trunk p.Material=M.Wood p.CanCollide=true p.CanQuery=false p.CanTouch=false
+	p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	p.CFrame=CF(o.x,y+.55,o.z)*A(0,o.yaw,0)
+	p.Parent=m
+	part(m,"Moss",V(o.len*.5,.3,1.2),CF(o.x,y+1.05,o.z)*A(0,o.yaw,0),C.moss,M.Grass,{decor=true,noShadow=true})
+end
+local function stoneCluster(f,o)
+	local y=ground(o.x,o.z)
+	local m=Instance.new("Model") m.Name="StoneArrangement" m.Parent=f
+	cyl(m,"Gravel",.2,7,CF(o.x,y+.1,o.z),C.stone,M.Sand,{decor=true,noShadow=true})
+	for i=1,o.n do
+		local a=i/o.n*6.283
+		local r=1.5+(i%2)*1.2
+		part(m,"Stone",V(1.4,1.8+(i%3)*.5,1.2),CF(o.x+math.cos(a)*r,y+.9,o.z+math.sin(a)*r)*A(.1,a,.15),C.stoneDark,M.Slate,{decor=true})
+	end
+end
+function B.sanctuaryZone(f,W)
+	local s=W.sanctuary
+	local p=part(f,"SanctuaryZone",V(s.w,24,s.d),CF(s.x,ground(s.x,s.z)+8,s.z),C.violet,M.SmoothPlastic,{decor=true,transparency=1,noShadow=true})
+	p.CanQuery=false p.CanTouch=false
+	Tags:AddTag(p,"OF_Sanctuary")
+	local sp=Instance.new("SpawnLocation")
+	sp.Name="ShrineSpawn" sp.Anchored=true sp.Neutral=true sp.Duration=0 sp.Size=V(8,.4,8)
+	sp.CFrame=CF(W.spawn.x,ground(W.spawn.x,W.spawn.z)+.2,W.spawn.z) sp.Material=M.Slate sp.Color=C.stoneDark sp.Transparency=0
+	sp.Parent=f
+end
+
+-- Public: build everything. Idempotent via attribute. Returns stats table.
+local function lake(f,lk)
+	local m=Instance.new("Model") m.Name="Lake" m.Parent=f
+	local y=L.BaseY-.5
+	local rng=L.rng(L.Seed+31)
+	for i=1,16 do
+		local a=i/16*6.2832
+		local rr=lk.r+rng.range(-1.5,2.5)
+		local x,z=lk.x+math.cos(a)*rr,lk.z+math.sin(a)*rr
+		local gy=ground(x,z)
+		if rng.next()<.5 then
+			part(m,"ShoreRock",V(rng.range(1.4,3),rng.range(1,2),rng.range(1.4,3)),CF(x,gy+.4,z)*A(.1,rng.range(0,6.28),.1),C.stone,M.Rock,{decor=true})
+		else
+			for _=1,3 do
+				part(m,"Reed",V(.12,rng.range(2.4,4),.12),CF(x+rng.range(-.6,.6),gy+1.4,z+rng.range(-.6,.6))*A(rng.range(-.1,.1),0,rng.range(-.1,.1)),C.verm,M.Grass,{decor=true,tag="OF_Sway"})
+			end
+		end
+	end
+	local dx,dz=lk.x+lk.r-3,lk.z
+	local dy=ground(dx,dz)
+	part(m,"Dock",V(3,.4,7),CF(dx,math.max(dy,y+.6),dz-2),C.woodLight,M.WoodPlanks)
+	for _,sd in {-1,1} do part(m,"DockPost",V(.5,3,.5),CF(dx+sd*1.2,y-1,dz-4.5),C.wood,M.Wood) end
+end
+local function tower(f,t)
+	local m=Instance.new("Model") m.Name="Watchtower" m.Parent=f
+	local y=ground(t.x,t.z)
+	local cf=CF(t.x,y,t.z)*A(0,t.yaw or 0,0)
+	local h=14
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		part(m,"Post",V(.9,h,.9),cf*CF(sx*2.6,h*.5,sz*2.6),C.wood,M.Wood)
+	end end
+	for _,sy in {4,9} do
+		part(m,"BraceX",V(6.2,.5,.5),cf*CF(0,sy,2.6),C.wood,M.Wood,{decor=true})
+		part(m,"BraceX",V(6.2,.5,.5),cf*CF(0,sy,-2.6),C.wood,M.Wood,{decor=true})
+		part(m,"BraceZ",V(.5,.5,6.2),cf*CF(2.6,sy,0),C.wood,M.Wood,{decor=true})
+		part(m,"BraceZ",V(.5,.5,6.2),cf*CF(-2.6,sy,0),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Platform",V(7,.6,7),cf*CF(0,h,0),C.woodLight,M.WoodPlanks)
+	for _,sd in {-1,1} do
+		part(m,"Rail",V(7,.4,.4),cf*CF(0,h+1.2,sd*3.3),C.wood,M.Wood,{decor=true})
+		part(m,"Rail",V(.4,.4,7),cf*CF(sd*3.3,h+1.2,0),C.wood,M.Wood,{decor=true})
+	end
+	hipRoof(m,cf*CF(0,h+2.2,0),8.4,3,C.stoneDark)
+	for i=1,6 do part(m,"Rung",V(1.6,.3,.3),cf*CF(0,i*2,-2.9),C.woodLight,M.Wood,{decor=true}) end
+	part(m,"Banner",V(.2,4,1.6),cf*CF(3.4,h-1,0),C.verm,M.Fabric,{decor=true,tag="OF_Sway"})
+	addLight(m,12,.8,RGB(255,196,120))
+end
+function B.build(log)
+	log=log or function() end
+	if workspace:GetAttribute("OF_WorldBuilt") then return {skipped=true} end
+	workspace:SetAttribute("OF_WorldBuilt",true)
+	local t0=os.clock()
+	root=workspace:FindFirstChild("OF_World") or Instance.new("Folder") root.Name="OF_World" root.Parent=workspace
+	B.lighting()
+	local W=L.generate()
+	local errs=L.validate(W)
+	if #errs>0 then log("layout validation: "..table.concat(errs,"; ")) end
+	B.terrain()
+	log("terrain done "..("%.1fs"):format(os.clock()-t0))
+	local c={n=0}
+	local fStruct=folder("Structures") local fVeg=folder("Vegetation") local fLight=folder("Lanterns")
+	for _,o in W.torii do torii(fStruct,o) yield(1,4,c) end
+	shrine(fStruct,W.shrine,W.sanctuary) pagoda(fStruct,W.pagoda) arena(fStruct) bridge(fStruct) waterfall(fStruct)
+	for _,t in W.towers or {} do tower(fStruct,t) end
+	for _,h in W.houses do house(fStruct,h) end
+	for _,p in W.pillars do pillar(fStruct,p) end
+	task.wait()
+	for _,o in W.lanterns do lantern(fLight,o) end
+	local n={n=0}
+	for _,o in W.bamboo do bamboo(fVeg,o,n) yield(1,60,c) end
+	for _,o in W.sakura do local sm=sakura(fVeg,o) if vegN%2==0 and sm then petals(sm:FindFirstChild("Canopy"),C.sakuraPale,3) end vegN+=1 yield(1,10,c) end
+	for _,r in W.rocks do
+		local y=ground(r.x,r.z)
+		part(fVeg,"Rock",V(r.s*1.6,r.s,r.s*1.3),CF(r.x,y+r.s*.35,r.z)*A(.1,r.yaw,.12),C.stone,M.Rock)
+	end
+	for _,o in W.paddies or {} do ricePaddy(fStruct,o) end
+	if W.pond then pond(fVeg,W.pond) end
+	for _,lk in L.Lakes do lake(fVeg,lk) end
+	for _,o in W.stairs or {} do stoneStairs(fStruct,o) end
+	if W.well then well(fStruct,W.well) end
+	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
+	for _,o in W.forest or {} do forestTree(fVeg,o) yield(1,40,c) end
+	for _,o in W.groundcover or {} do groundcover(fVeg,o) yield(1,60,c) end
+	for _,o in W.logs or {} do fallenLog(fVeg,o) end
+	for _,o in W.stoneClusters or {} do stoneCluster(fStruct,o) end
+	for _,o in W.props do prop(fStruct,o) end
+	-- realistic prop population (raycast-grounded, region-aware) after terrain + structures exist
+	local Props=require(script.Parent:WaitForChild("Props"))
+	local pctx={part=part,cyl=cyl,C=C,M=M,V=V,CF=CF,A=A,RGB=RGB,ground=ground,folder=folder,rng=L.rng(L.Seed+7)}
+	local propCount=Props.populate(W.propPlan or {},pctx)
+	for _,o in W.anomalies do anomaly(fStruct,o) end
+	B.sanctuaryZone(fStruct,W)
+	local fDummy=folder("Targets")
+	for _,d in W.dummies do dummy(fDummy,d) end
+	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,props=propCount,layoutErrors=#errs}
+	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
+	return stats
+end
+-- Cleanup + regeneration support: tear down the generated world so B.build can run again.
+function B.reset()
+	local f=workspace:FindFirstChild("OF_World")
+	if f then f:Destroy() end
+	workspace.Terrain:Clear()
+	workspace:SetAttribute("OF_WorldBuilt",nil)
+	root=nil lit=0 emitters=0 vegN=0
+end
+return B
+
+end,
+["ServerStorage/World/Props"]=function(script,require)
+-- ONE FRAME | Realistic prop library + intelligent population engine (server).
+-- Pure construction: every prop is assembled from multiple proportioned parts with material
+-- variation + weathering. Placement plan comes from Layout.planProps (headless-validated).
+-- Props.populate(plan, ctx) raycasts terrain for ground, validates, and builds. No per-frame scripts.
+local Props={}
+local Lib={}
+-- upvalues bound by populate() from the Builder context before any builder runs
+local part,cyl,C,M,V,CF,A,RGB
+local function woodTone(rng)
+	local t=rng.range(-.12,.12)
+	return Color3.new(math.clamp(.42+t,0,1),math.clamp(.30+t*.8,0,1),math.clamp(.20+t*.5,0,1))
+end
+local function moss(m,cf,size)
+	part(m,"Moss",size,cf*CF(0,size.Y*.5+.02,0),C.moss,M.Grass,{decor=true,noShadow=true})
+end
+local function plankBox(m,cf,w,h,d,col,rng)
+	-- crate body + individual planks + corner reinforcement
+	part(m,"Body",V(w,h,d),cf*CF(0,h*.5,0),col,M.WoodPlanks)
+	local n=math.max(2,math.floor(w/1.1))
+	for i=1,n do
+		local x=-w*.5+(i-.5)*w/n
+		part(m,"Plank",V(w/n*.82,h*.92,.12),cf*CF(x,h*.5,d*.5+.06),col,M.Wood,{decor=true})
+	end
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		part(m,"Reinf",V(.22,h+.1,.22),cf*CF(sx*w*.5,h*.5,sz*d*.5),C.wood,M.Wood,{decor=true})
+	end end
+	part(m,"Lid",V(w+.2,.18,d+.2),cf*CF(0,h+.09,0),col,M.WoodPlanks,{decor=true})
+end
+local function wheel(m,cf,r,rng)
+	cyl(m,"Rim",.3,r*2,cf*A(0,0,math.pi/2),C.wood,M.Wood)
+	cyl(m,"Hub",.4,r*.5,cf*A(0,0,math.pi/2),C.woodDark or C.wood,M.Wood,{decor=true})
+	for i=1,6 do
+		local a=i/6*math.pi*2
+		part(m,"Spoke",V(.12,r*1.7,.12),cf*A(a,0,math.pi/2),C.wood,M.Wood,{decor=true})
+	end
+end
+
+-- ===== VILLAGE =====
+function Lib.barrel(m,o,rng)
+	local s=o.scale
+	local col=woodTone(rng)
+	local h=2.6*s
+	cyl(m,"Body",h,1.7*s,CF(o.x,o.y+h*.5,o.z),col,M.WoodPlanks)
+	for _,yy in {.25,.75} do cyl(m,"Hoop",.18,1.78*s,CF(o.x,o.y+h*yy,o.z),C.metal or RGB(70,66,60),M.Metal,{decor=true}) end
+	cyl(m,"Lid",.15,1.6*s,CF(o.x,o.y+h+.05,o.z),col,M.WoodPlanks,{decor=true})
+	if o.variant==3 then moss(m,CF(o.x,o.y,o.z),V(1.2*s,.1,1.2*s)) end
+end
+function Lib.crate(m,o,rng)
+	local s=o.scale
+	plankBox(m,CF(o.x,o.y,o.z)*A(0,o.yaw,0),2.2*s,2.2*s,2.2*s,woodTone(rng),rng)
+end
+function Lib.basket(m,o,rng)
+	local s=o.scale
+	cyl(m,"Body",1.3*s,1.5*s,CF(o.x,o.y+.65*s,o.z),RGB(150,120,70),M.Fabric)
+	cyl(m,"Rim",.15,1.6*s,CF(o.x,o.y+1.3*s,o.z),RGB(120,92,50),M.Fabric,{decor=true})
+	part(m,"Handle",V(.12,.7*s,.12),CF(o.x,o.y+1.6*s,o.z),RGB(120,92,50),M.Wood,{decor=true})
+end
+function Lib.pot(m,o,rng)
+	local s=o.scale
+	local col=if o.variant==1 then RGB(120,80,60) elseif o.variant==2 then RGB(90,96,110) else RGB(150,140,120)
+	cyl(m,"Belly",1.6*s,1.8*s,CF(o.x,o.y+.8*s,o.z),col,M.Slate)
+	cyl(m,"Neck",.5*s,1.1*s,CF(o.x,o.y+1.7*s,o.z),col,M.Slate,{decor=true})
+	cyl(m,"Rim",.18,1.25*s,CF(o.x,o.y+2*s,o.z),col,M.Slate,{decor=true})
+end
+function Lib.bucket(m,o,rng)
+	local s=o.scale
+	cyl(m,"Body",1.3*s,1.3*s,CF(o.x,o.y+.65*s,o.z),woodTone(rng),M.WoodPlanks)
+	cyl(m,"Water",.1,1.15*s,CF(o.x,o.y+1.2*s,o.z),RGB(50,70,90),M.SmoothPlastic,{decor=true,transparency=.3})
+	part(m,"Handle",V(.1,.8*s,.1),CF(o.x,o.y+1.6*s,o.z),C.metal or RGB(70,66,60),M.Metal,{decor=true})
+end
+function Lib.bench(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Seat",V(3.4*s,.3,1.1*s),cf*CF(0,1.1*s,0),woodTone(rng),M.WoodPlanks)
+	for _,sx in {-1,1} do part(m,"Leg",V(.3,1.1*s,.9*s),cf*CF(sx*1.4*s,.55*s,0),C.wood,M.Wood) end
+	part(m,"Back",V(3.4*s,.9*s,.2),cf*CF(0,1.7*s,-.5*s),woodTone(rng),M.WoodPlanks,{decor=true})
+end
+function Lib.table(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Top",V(2.6*s,.25,1.8*s),cf*CF(0,1.5*s,0),woodTone(rng),M.WoodPlanks)
+	for _,sx in {-1,1} do for _,sz in {-1,1} do part(m,"Leg",V(.25,1.5*s,.25),cf*CF(sx*1.1*s,.75*s,sz*.7*s),C.wood,M.Wood) end end
+end
+function Lib.cart(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	local col=woodTone(rng)
+	part(m,"Frame",V(4.2*s,.4,2*s),cf*CF(0,1.3*s,0),col,M.WoodPlanks)
+	part(m,"Cargo",V(3.6*s,1.1*s,1.8*s),cf*CF(-.2*s,2*s,0),col,M.Wood)
+	for _,sz in {-1,1} do part(m,"Side",V(3.6*s,.9*s,.15),cf*CF(-.2*s,2.4*s,sz*.9*s),col,M.Wood,{decor=true}) end
+	for _,sz in {-1,1} do wheel(m,cf*CF(1.2*s,.9*s,sz*1.05*s),.9*s,rng) end
+	cyl(m,"Axle",.2,2.3*s,cf*CF(1.2*s,.9*s,0)*A(math.pi/2,0,0),C.wood,M.Wood,{decor=true})
+	for _,sz in {-1,1} do part(m,"Handle",V(2.2*s,.18,.18),cf*CF(-2.8*s,1.5*s,sz*.7*s)*A(0,0,.2),col,M.Wood,{decor=true}) end
+	if o.variant==3 then part(m,"Tarp",V(3.4*s,.1,1.7*s),cf*CF(-.2*s,2.7*s,0),C.fabric or RGB(120,110,90),M.Fabric,{decor=true}) end
+end
+function Lib.stall(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Counter",V(4*s,1.6*s,2*s),cf*CF(0,.8*s,0),woodTone(rng),M.WoodPlanks)
+	for _,sx in {-1,1} do part(m,"Post",V(.3,4*s,.3),cf*CF(sx*1.9*s,2*s,-.9*s),C.wood,M.Wood) end
+	part(m,"Canopy",V(4.6*s,.2,3*s),cf*CF(0,4*s,-.3*s)*A(.18,0,0),C.verm or RGB(150,40,40),M.Fabric)
+	part(m,"Goods",V(3*s,.5,1.2*s),cf*CF(0,1.85*s,0),RGB(180,150,90),M.Fabric,{decor=true})
+end
+function Lib.hangLantern(m,o,rng)
+	local s=o.scale
+	part(m,"Post",V(.25,4.5*s,.25),CF(o.x,o.y+2.25*s,o.z),C.wood,M.Wood)
+	part(m,"Arm",V(1.4*s,.18,.18),CF(o.x+.6*s,o.y+4.4*s,o.z),C.wood,M.Wood,{decor=true})
+	local lp=part(m,"Lantern",V(.9*s,1.2*s,.9*s),CF(o.x+1.2*s,o.y+3.7*s,o.z),RGB(230,180,120),M.SmoothPlastic,{decor=true,noShadow=true})
+	lp.Material=Enum.Material.Neon lp.Transparency=.15
+end
+function Lib.awning(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	for _,sx in {-1,1} do part(m,"Post",V(.25,3.4*s,.25),cf*CF(sx*2*s,1.7*s,0),C.wood,M.Wood) end
+	part(m,"Cloth",V(4.4*s,.12,2.6*s),cf*CF(0,3.4*s,.6*s)*A(.22,0,0),C.fabric or RGB(140,120,90),M.Fabric)
+	part(m,"Valance",V(4.4*s,.5,.1),cf*CF(0,3.1*s,1.85*s),C.verm or RGB(150,40,40),M.Fabric,{decor=true})
+end
+function Lib.fence(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	local col=woodTone(rng)
+	for _,sx in {-1,1} do part(m,"Post",V(.3,2.2*s,.3),cf*CF(sx*2*s,1.1*s,0),col,M.Wood) end
+	for _,yy in {.8,1.6} do part(m,"Rail",V(4.2*s,.22,.18),cf*CF(0,yy*s,0),col,M.Wood,{decor=true}) end
+	if o.variant==3 then part(m,"Broken",V(1.6*s,.2,.18),cf*CF(1.2*s,1.1*s,0)*A(0,0,.5),col,M.Wood,{decor=true}) end
+end
+function Lib.firewood(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	for row=1,3 do for i=1,4-row do
+		cyl(m,"Log",.5*s,2.2*s,cf*CF((i-(4-row)*.5)*.55*s,(row-.5)*.5*s,0)*A(0,0,math.pi/2),woodTone(rng),M.Wood,{decor=true})
+	end end
+end
+function Lib.rope(m,o,rng)
+	local s=o.scale
+	cyl(m,"Coil",.5*s,1.4*s,CF(o.x,o.y+.25*s,o.z),RGB(160,140,90),M.Fabric)
+	cyl(m,"Coil2",.4*s,1*s,CF(o.x,o.y+.6*s,o.z),RGB(150,130,80),M.Fabric,{decor=true})
+end
+
+-- ===== SHRINE / ARCHITECTURE =====
+function Lib.stoneLantern(m,o,rng)
+	local s=o.scale
+	local col=if o.variant==1 then C.stone else RGB(110,110,116)
+	part(m,"Base",V(1.8*s,.5*s,1.8*s),CF(o.x,o.y+.25*s,o.z),col,M.Slate)
+	cyl(m,"Pedestal",.7*s,1.1*s,CF(o.x,o.y+.85*s,o.z),col,M.Slate,{decor=true})
+	cyl(m,"Post",1.4*s,.5*s,CF(o.x,o.y+1.9*s,o.z),col,M.Slate)
+	part(m,"Housing",V(1.2*s,1*s,1.2*s),CF(o.x,o.y+3.1*s,o.z),col,M.Slate)
+	local fire=part(m,"Light",V(.8*s,.6*s,.8*s),CF(o.x,o.y+3.1*s,o.z),RGB(235,170,90),M.Neon,{decor=true,noShadow=true})
+	fire.Transparency=.2
+	part(m,"Roof",V(1.8*s,.4*s,1.8*s),CF(o.x,o.y+3.8*s,o.z),col,M.Slate,{decor=true})
+	part(m,"Cap",V(.6*s,.5*s,.6*s),CF(o.x,o.y+4.2*s,o.z),col,M.Slate,{decor=true})
+	if o.variant==3 then moss(m,CF(o.x,o.y+.5*s,o.z),V(1.4*s,.08,1.4*s)) end
+end
+function Lib.sign(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Post",V(.3,3*s,.3),cf*CF(0,1.5*s,0),C.wood,M.Wood)
+	part(m,"Board",V(2.2*s,1.2*s,.2),cf*CF(0,2.6*s,0),woodTone(rng),M.WoodPlanks)
+	part(m,"Frame",V(2.4*s,.18,.24),cf*CF(0,3.2*s,0),C.wood,M.Wood,{decor=true})
+end
+function Lib.offeringBox(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Box",V(3*s,1.6*s,2*s),cf*CF(0,.8*s,0),C.wood,M.WoodPlanks)
+	for i=1,5 do part(m,"Slat",V(.18,.3*s,2*s),cf*CF(-1.2*s+i*.6*s,1.7*s,0),C.woodDark or C.wood,M.Wood,{decor=true}) end
+	part(m,"Trim",V(3.2*s,.3,2.2*s),cf*CF(0,1.65*s,0),C.verm or RGB(150,40,40),M.Wood,{decor=true})
+end
+function Lib.statue(m,o,rng)
+	local s=o.scale
+	local col=C.stoneDark or RGB(90,90,96)
+	part(m,"Plinth",V(1.8*s,.8*s,1.8*s),CF(o.x,o.y+.4*s,o.z),col,M.Slate)
+	part(m,"Body",V(1.2*s,2.2*s,1*s),CF(o.x,o.y+1.9*s,o.z),col,M.Slate)
+	part(m,"Head",V(.9*s,.9*s,.9*s),CF(o.x,o.y+3.3*s,o.z),col,M.Slate,{shape=Enum.PartType.Ball})
+	if o.variant==2 then part(m,"Ears",V(1.3*s,.4*s,.5*s),CF(o.x,o.y+3.8*s,o.z),col,M.Slate,{decor=true}) end
+	moss(m,CF(o.x,o.y+.8*s,o.z),V(1.4*s,.08,1.4*s))
+end
+function Lib.prayerRack(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	for _,sx in {-1,1} do part(m,"Post",V(.25,3*s,.25),cf*CF(sx*1.6*s,1.5*s,0),C.wood,M.Wood) end
+	part(m,"Beam",V(3.6*s,.2,.2),cf*CF(0,2.9*s,0),C.wood,M.Wood)
+	for i=1,5 do
+		part(m,"Plaque",V(.5*s,.7*s,.08),cf*CF(-1.2*s+i*.6*s,2.3*s,0),woodTone(rng),M.WoodPlanks,{decor=true,tag="OF_Sway"})
+	end
+end
+
+-- ===== FOREST =====
+function Lib.fallenTree(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y+.6*s,o.z)*A(0,o.yaw,math.pi/2)
+	cyl(m,"Trunk",9*s,1.3*s,cf,woodTone(rng),M.Wood)
+	part(m,"Moss",V(4*s,.25,1.2*s),CF(o.x,o.y+1.2*s,o.z)*A(0,o.yaw,0),C.moss,M.Grass,{decor=true,noShadow=true})
+	for _,e in {-1,1} do cyl(m,"Root",.4,1.5*s,CF(o.x+math.cos(o.yaw)*e*4.5*s,o.y+.5*s,o.z-math.sin(o.yaw)*e*4.5*s)*A(0,o.yaw,math.pi/2),C.wood,M.Wood,{decor=true}) end
+end
+function Lib.branch(m,o,rng)
+	local s=o.scale
+	cyl(m,"Branch",.22,3*s,CF(o.x,o.y+.15,o.z)*A(0,o.yaw,math.pi/2),woodTone(rng),M.Wood,{decor=true})
+	part(m,"Twig",V(.1,.1,1.2*s),CF(o.x+.6*s,o.y+.2,o.z)*A(0,o.yaw+.6,0),C.wood,M.Wood,{decor=true})
+end
+function Lib.stump(m,o,rng)
+	local s=o.scale
+	cyl(m,"Stump",1.2*s,1.6*s,CF(o.x,o.y+.6*s,o.z),woodTone(rng),M.Wood)
+	cyl(m,"Rings",.1,1.5*s,CF(o.x,o.y+1.2*s,o.z),RGB(120,92,60),M.Wood,{decor=true})
+	if o.variant==2 then part(m,"Mushroom",V(.4,.3,.4),CF(o.x+.7*s,o.y+.9*s,o.z),RGB(200,180,150),M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball}) end
+end
+function Lib.mushroom(m,o,rng)
+	local s=o.scale
+	for i=1,3 do
+		local dx,dz=(i-2)*.4*s,(i%2)*.3*s
+		cyl(m,"Stem",.5*s,.22*s,CF(o.x+dx,o.y+.25*s,o.z+dz),RGB(225,220,205),M.SmoothPlastic,{decor=true})
+		part(m,"Cap",V(.6*s,.3*s,.6*s),CF(o.x+dx,o.y+.55*s,o.z+dz),if o.variant==1 then RGB(190,60,50) else RGB(200,170,120),M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball})
+	end
+end
+function Lib.flower(m,o,rng)
+	local s=o.scale
+	local col=if o.variant==1 then RGB(230,120,170) elseif o.variant==2 then RGB(240,210,90) else RGB(180,140,230)
+	for i=1,4 do
+		local a=i/4*6.283
+		part(m,"Stem",V(.08,.8*s,.08),CF(o.x+math.cos(a)*.3*s,o.y+.4*s,o.z+math.sin(a)*.3*s),C.leaf,M.Grass,{decor=true,noShadow=true})
+		part(m,"Bloom",V(.3*s,.2*s,.3*s),CF(o.x+math.cos(a)*.3*s,o.y+.85*s,o.z+math.sin(a)*.3*s),col,M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball,noShadow=true})
+	end
+end
+function Lib.fern(m,o,rng)
+	local s=o.scale
+	for i=1,5 do
+		local a=i/5*6.283
+		part(m,"Frond",V(1.6*s,.12,.4*s),CF(o.x+math.cos(a)*.5*s,o.y+.4*s,o.z+math.sin(a)*.5*s)*A(0,a,.4),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,tag="OF_Sway"})
+	end
+end
+function Lib.grass(m,o,rng)
+	local s=o.scale
+	for i=1,5 do
+		local a=i/5*6.283
+		part(m,"Blade",V(.1,1.3*s,.3*s),CF(o.x+math.cos(a)*.25*s,o.y+.6*s,o.z+math.sin(a)*.25*s)*A(.15,a,0),C.leaf,M.Grass,{decor=true,noShadow=true,tag="OF_Sway"})
+	end
+end
+function Lib.bush(m,o,rng)
+	local s=o.scale
+	part(m,"Bush",V(2.2*s,1.5*s,2.2*s),CF(o.x,o.y+.7*s,o.z),C.leaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+	if o.variant==2 then part(m,"Berries",V(.3,.3,.3),CF(o.x+.6*s,o.y+1.2*s,o.z+.4*s),RGB(190,50,60),M.SmoothPlastic,{decor=true,shape=Enum.PartType.Ball}) end
+end
+function Lib.root(m,o,rng)
+	local s=o.scale
+	for i=1,3 do
+		local a=o.yaw+i*.7
+		part(m,"Root",V(2*s,.3,.4),CF(o.x+math.cos(a)*.8*s,o.y+.15,o.z+math.sin(a)*.8*s)*A(0,a,.1),woodTone(rng),M.Wood,{decor=true})
+	end
+end
+function Lib.stones(m,o,rng)
+	local s=o.scale
+	for i=1,4 do
+		local a=i/4*6.283+o.yaw
+		part(m,"Stone",V(1*s,.7*s,.9*s),CF(o.x+math.cos(a)*.7*s,o.y+.3*s,o.z+math.sin(a)*.7*s)*A(.1,a,.1),C.stone,M.Rock,{decor=true})
+	end
+end
+function Lib.leaves(m,o,rng)
+	local s=o.scale
+	part(m,"LeafLitter",V(2.4*s,.1,2.4*s),CF(o.x,o.y+.05,o.z),if o.variant==1 then C.maple else C.leaf,M.Grass,{decor=true,noShadow=true,transparency=.15})
+end
+function Lib.bambooCluster(m,o,rng)
+	local s=o.scale
+	for i=1,4 do
+		local dx,dz=(i%2)*.6*s-.3*s,math.floor(i/2)*.6*s-.3*s
+		cyl(m,"Stalk",7*s,.35*s,CF(o.x+dx,o.y+3.5*s,o.z+dz)*A(.03,0,.04),C.bamboo or RGB(96,128,66),M.Grass,{decor=true,tag="OF_Sway"})
+		part(m,"Leaves",V(1.4*s,.8*s,1.4*s),CF(o.x+dx,o.y+7*s,o.z+dz),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,shape=Enum.PartType.Ball,tag="OF_Sway"})
+	end
+end
+
+-- ===== ROAD =====
+function Lib.stoneMarker(m,o,rng)
+	local s=o.scale
+	part(m,"Marker",V(.8*s,2*s,.6*s),CF(o.x,o.y+1*s,o.z)*A(0,o.yaw,.03),C.stone,M.Slate)
+	part(m,"Cap",V(1*s,.3,.8*s),CF(o.x,o.y+2.1*s,o.z),C.stoneDark or C.stone,M.Slate,{decor=true})
+	moss(m,CF(o.x,o.y,o.z),V(.7*s,.06,.6*s))
+end
+function Lib.signpost(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Post",V(.3,3.4*s,.3),cf*CF(0,1.7*s,0),C.wood,M.Wood)
+	part(m,"Arm1",V(2*s,.5,.18),cf*CF(.7*s,3*s,0),woodTone(rng),M.WoodPlanks)
+	part(m,"Arm2",V(1.6*s,.45,.18),cf*CF(-.5*s,2.4*s,0)*A(0,.4,0),woodTone(rng),M.WoodPlanks,{decor=true})
+end
+function Lib.roadsideShrine(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Base",V(2*s,.6*s,1.6*s),cf*CF(0,.3*s,0),C.stone,M.Slate)
+	part(m,"Box",V(1.4*s,1.6*s,1.2*s),cf*CF(0,1.4*s,0),C.wood,M.WoodPlanks)
+	part(m,"Roof",V(2.2*s,.3,1.8*s),cf*CF(0,2.4*s,0),C.roof,M.Slate,{decor=true})
+	part(m,"RoofUp",V(1.6*s,.25,1.3*s),cf*CF(0,2.65*s,0),C.stoneDark or C.stone,M.Slate,{decor=true})
+end
+function Lib.brokenCart(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,.12)
+	part(m,"Frame",V(3.6*s,.35,1.8*s),cf*CF(0,.8*s,0),woodTone(rng),M.WoodPlanks)
+	part(m,"Side",V(3*s,.7*s,.15),cf*CF(0,1.2*s,.8*s),woodTone(rng),M.Wood,{decor=true})
+	wheel(m,cf*CF(1*s,.7*s,1*s),.8*s,rng)
+	part(m,"BrokenWheel",V(.2,1.4*s,.2),cf*CF(-1.2*s,.5*s,-1*s)*A(0,0,.8),C.wood,M.Wood,{decor=true})
+	part(m,"Spill",V(1.6*s,.4,1.2*s),cf*CF(-2.4*s,.2*s,0),RGB(150,130,90),M.Ground,{decor=true})
+end
+function Lib.brokenFence(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Post",V(.3,1.8*s,.3),cf*CF(-1.5*s,.9*s,0),woodTone(rng),M.Wood)
+	part(m,"PostLean",V(.3,1.6*s,.3),cf*CF(1.5*s,.7*s,0)*A(0,0,.4),woodTone(rng),M.Wood,{decor=true})
+	part(m,"Rail",V(2.4*s,.2,.16),cf*CF(0,1.2*s,0)*A(0,0,.25),woodTone(rng),M.Wood,{decor=true})
+	part(m,"Fallen",V(2*s,.2,.16),cf*CF(.4*s,.15,.6*s)*A(0,.5,0),woodTone(rng),M.Wood,{decor=true})
+end
+function Lib.restArea(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Bench",V(3*s,.3,1*s),cf*CF(0,1*s,0),woodTone(rng),M.WoodPlanks)
+	for _,sx in {-1,1} do part(m,"Leg",V(.3,1*s,.8*s),cf*CF(sx*1.2*s,.5*s,0),C.wood,M.Wood) end
+	part(m,"Roof",V(3.6*s,.2,2.4*s),cf*CF(0,3.2*s,0),C.roof,M.Slate,{decor=true})
+	for _,sx in {-1,1} do part(m,"Post",V(.25,3.2*s,.25),cf*CF(sx*1.6*s,1.6*s,-.9*s),C.wood,M.Wood) end
+end
+
+-- ===== RIVER =====
+function Lib.bankStone(m,o,rng)
+	local s=o.scale
+	part(m,"Stone",V(2*s,1.2*s,1.6*s),CF(o.x,o.y+.5*s,o.z)*A(.1,o.yaw,.12),C.stone,M.Rock)
+	if o.variant==2 then moss(m,CF(o.x,o.y+1.1*s,o.z),V(1.4*s,.08,1.2*s)) end
+end
+function Lib.reeds(m,o,rng)
+	local s=o.scale
+	for i=1,6 do
+		local a=i/6*6.283
+		part(m,"Reed",V(.08,2*s,.15),CF(o.x+math.cos(a)*.4*s,o.y+1*s,o.z+math.sin(a)*.4*s)*A(.1,a,0),C.bambooLeaf,M.Grass,{decor=true,noShadow=true,tag="OF_Sway"})
+	end
+end
+function Lib.dock(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Deck",V(5*s,.3,2.4*s),cf*CF(0,.6*s,0),woodTone(rng),M.WoodPlanks)
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		cyl(m,"Pile",1.6*s,.4,cf*CF(sx*2.2*s,-.2*s,sz*1*s),C.wood,M.Wood,{decor=true})
+	end end
+	part(m,"Post",V(.3,1.6*s,.3),cf*CF(2.3*s,1.4*s,1*s),C.wood,M.Wood,{decor=true})
+end
+
+-- ===== STORYTELLING =====
+function Lib.campfire(m,o,rng)
+	local s=o.scale
+	for i=1,6 do
+		local a=i/6*6.283
+		part(m,"RingStone",V(.6,.5,.5),CF(o.x+math.cos(a)*1.1*s,o.y+.25,o.z+math.sin(a)*1.1*s)*A(0,a,0),C.stone,M.Rock,{decor=true})
+	end
+	for i=1,3 do
+		local a=i/3*6.283
+		cyl(m,"Log",.3,1.8*s,CF(o.x,o.y+.3,o.z)*A(0,a,math.pi/2-.3),woodTone(rng),M.Wood,{decor=true})
+	end
+	local ember=part(m,"Ember",V(.8,.3,.8),CF(o.x,o.y+.35,o.z),RGB(220,110,50),M.Neon,{decor=true,noShadow=true})
+	ember.Transparency=.3
+end
+function Lib.supplies(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	plankBox(m,cf*CF(0,0,0),1.8*s,1.8*s,1.8*s,woodTone(rng),rng)
+	cyl(m,"Sack",1.2*s,1.2*s,cf*CF(1.6*s,.6*s,.4*s),RGB(150,135,95),M.Fabric,{decor=true})
+	part(m,"Crate2",V(1.3*s,1.3*s,1.3*s),cf*CF(-1.4*s,.65*s,-.3*s)*A(0,.4,0),woodTone(rng),M.WoodPlanks,{decor=true})
+end
+function Lib.tools(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Handle",V(.15,2.4*s,.15),cf*CF(0,1.2*s,0)*A(0,0,.3),C.wood,M.Wood,{decor=true})
+	part(m,"Head",V(.7*s,.4,.3),cf*CF(.6*s,2.2*s,0),C.metal or RGB(80,78,74),M.Metal,{decor=true})
+	part(m,"Bucket",V(1*s,1*s,1*s),cf*CF(1.2*s,.5*s,.6*s),woodTone(rng),M.WoodPlanks,{decor=true})
+end
+function Lib.belongings(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,0)
+	part(m,"Pack",V(1.2*s,.9*s,.8*s),cf*CF(0,.45*s,0),RGB(120,100,70),M.Fabric)
+	part(m,"Bottle",V(.3,.7*s,.3),cf*CF(.9*s,.35*s,.3*s),RGB(90,110,90),M.SmoothPlastic,{decor=true})
+	part(m,"Cloth",V(1.4*s,.08,1*s),cf*CF(-.8*s,.05,.4*s)*A(0,.5,0),C.fabric or RGB(130,110,90),M.Fabric,{decor=true})
+end
+function Lib.ruinedDecor(m,o,rng)
+	local s=o.scale
+	local cf=CF(o.x,o.y,o.z)*A(0,o.yaw,.2)
+	part(m,"BrokenColumn",V(1*s,2.2*s,1*s),cf*CF(0,1.1*s,0),C.stoneDark or C.stone,M.Slate)
+	part(m,"Rubble",V(1.4*s,.6,1.2*s),cf*CF(1.2*s,.3,.4*s)*A(0,.6,.1),C.stone,M.Rock,{decor=true})
+	part(m,"FallenCap",V(1.2*s,.4,1.2*s),cf*CF(-1*s,.2,-.5*s)*A(0,.3,.3),C.stone,M.Slate,{decor=true})
+	moss(m,CF(o.x,o.y+2.2*s,o.z),V(.8*s,.06,.8*s))
+end
+
+-- ===== population engine =====
+local rayParams
+function Props.populate(plan,ctx)
+	part,cyl,C,M,V,CF,A,RGB=ctx.part,ctx.cyl,ctx.C,ctx.M,ctx.V,ctx.CF,ctx.A,ctx.RGB
+	local rng=ctx.rng
+	local folder=ctx.folder("Props")
+	rayParams=RaycastParams.new()
+	rayParams.FilterType=Enum.RaycastFilterType.Include
+	rayParams.FilterDescendantsInstances={workspace.Terrain}
+	rayParams.RespectCanCollide=false
+	local built=0
+	local c={n=0}
+	for _,o in plan do
+		local builder=Lib[o.kind]
+		if not builder then continue end
+		-- raycast straight down onto terrain only (props never stack on props/structures)
+		local origin=V(o.x,ctx.ground(o.x,o.z)+60,o.z)
+		local hit=workspace:Raycast(origin,V(0,-260,0),rayParams)
+		o.y=if hit then hit.Position.Y else ctx.ground(o.x,o.z)
+		o.normal=if hit then hit.Normal else V(0,1,0)
+		local m=Instance.new("Model") m.Name="Prop_"..o.kind
+		local ok,err=pcall(builder,m,o,rng)
+		if ok then m.Parent=folder built+=1 else m:Destroy() warn("[Props] "..o.kind..": "..tostring(err)) end
+		c.n+=1 if c.n%40==0 then task.wait() end
+	end
+	return built
+end
+function Props.clear()
+	local f=workspace:FindFirstChild("OF_World")
+	local p=f and f:FindFirstChild("Props")
+	if p then p:Destroy() end
+end
+Props.Library=Lib
+return Props
+
+end,
+["ServerStorage/UnitTest/RunUnitTest"]=function(script,require)
+-- RunUnitTest: discovers and runs unit test cases under ServerStorage.UnitTest.Cases.
+-- Each case module returns: function(t) ... end, using t.test(name, fn) and t.expect.
+-- Usage: require(ServerStorage.UnitTest.RunUnitTest)(filter, timeout)
+--   filter   optional string; runs only case modules whose name contains it
+--   timeout  optional seconds per case (default 5)
+local ServerStorage = game:GetService("ServerStorage")
+
+local function fmt(v)
+	if type(v) == "string" then return string.format("%q", v) end
+	return tostring(v)
+end
+
+local expect = {}
+function expect.equal(actual, expected)
+	if actual ~= expected then
+		error(string.format("expected %s, got %s", fmt(expected), fmt(actual)), 2)
+	end
+end
+function expect.truthy(value)
+	if not value then error(string.format("expected truthy, got %s", fmt(value)), 2) end
+end
+function expect.falsy(value)
+	if value then error(string.format("expected falsy, got %s", fmt(value)), 2) end
+end
+function expect.near(actual, expected, tolerance) -- use for floating point results
+	tolerance = tolerance or 1e-6
+	if type(actual) ~= "number" or math.abs(actual - expected) > tolerance then
+		error(string.format("expected %s within %s of %s", fmt(actual), fmt(tolerance), fmt(expected)), 2)
+	end
+end
+function expect.throws(fn) -- asserts fn raises; returns the error message
+	local ok, err = pcall(fn)
+	if ok then error("expected the function to throw, but it returned normally", 2) end
+	return err
+end
+function expect.deepEqual(actual, expected)
+	local function eq(a, b)
+		if a == b then return true end
+		if type(a) ~= "table" or type(b) ~= "table" then return false end
+		for k, v in pairs(a) do if not eq(v, b[k]) then return false end end
+		for k in pairs(b) do if a[k] == nil then return false end end
+		return true
+	end
+	if not eq(actual, expected) then error("tables are not deeply equal", 2) end
+end
+
+-- Runs one test in isolation with a yield-based timeout.
+-- A case that never yields (for example a tight infinite loop) cannot be
+-- preempted; the timeout only bounds cases that yield while waiting.
+local function runOne(fn, timeout)
+	local done, ok, err = false, false, nil
+	local cpuStart = os.clock()
+	task.spawn(function()
+		ok, err = pcall(fn)
+		done = true
+	end)
+	local waited = 0
+	while not done and waited < timeout do
+		waited += task.wait()
+	end
+	local elapsed = waited > 0 and waited or (os.clock() - cpuStart)
+	if not done then
+		return "timeout", elapsed, string.format("exceeded %.1fs", timeout)
+	elseif ok then
+		return "pass", elapsed, nil
+	else
+		return "fail", elapsed, tostring(err)
+	end
+end
+
+return function(filter, timeout)
+	timeout = timeout or 5
+	local totals = { run = 0, passed = 0, failed = 0 }
+	local sessionStart = os.clock()
+
+	for _, module in ipairs(ServerStorage.UnitTest.Cases:GetDescendants()) do
+		if module:IsA("ModuleScript") and (filter == nil or string.find(module.Name, filter, 1, true)) then
+			local okRequire, caseFn = pcall(require, module)
+			if not okRequire or type(caseFn) ~= "function" then
+				totals.run += 1; totals.failed += 1
+				warn(string.format("[FAIL] %s | case did not return a function: %s", module.Name, tostring(caseFn)))
+			else
+				local t = { expect = expect }
+				function t.test(name, fn)
+					totals.run += 1
+					local status, elapsed, message = runOne(fn, timeout)
+					if status == "pass" then
+						totals.passed += 1
+						print(string.format("[PASS] %s > %s (%.3fs)", module.Name, name, elapsed))
+					else
+						totals.failed += 1
+						warn(string.format("[%s] %s > %s (%.3fs) | %s", string.upper(status), module.Name, name, elapsed, message))
+					end
+				end
+				local okRun, runErr = pcall(caseFn, t)
+				if not okRun then
+					totals.run += 1; totals.failed += 1
+					warn(string.format("[FAIL] %s | error while building cases: %s", module.Name, tostring(runErr)))
+				end
+			end
+		end
+	end
+
+	print(string.format("[SUMMARY] %d run, %d passed, %d failed, %.3fs", totals.run, totals.passed, totals.failed, os.clock() - sessionStart))
+	return totals
+end
+
+end,
+["ServerStorage/UnitTest/Cases/Foundation_Test"]=function(script,require)
+return function(t)
+	local r=game.ReplicatedStorage.OneFrame
+	local D,M=require(r.Dynamics),require(r.Motion)
+	local expect=t.expect
+	for _,z in {.45,1} do
+		t.test("spring response independent of step size "..z,function()
+			local u,v=D.step(0,1,6,13,z,.5)
+			for _,hz in {10,30,60,144,240} do
+				local x,y=0,1
+				for _=1,hz/2 do x,y=D.step(x,y,6,13,z,1/hz) end
+				expect.near(x,u,.00001)
+				expect.near(y,v,.00001)
+			end
+		end)
+	end
+	t.test("closest pair of finite blade segments",function()
+		local p,d=D.closest(-Vector3.xAxis,Vector3.xAxis,-Vector3.yAxis,Vector3.yAxis)
+		expect.near(p.Magnitude,0)
+		expect.near(d,0)
+		local _,gap=D.closest(Vector3.zero,Vector3.xAxis,Vector3.yAxis,Vector3.xAxis+Vector3.yAxis)
+		expect.near(gap,1)
+	end)
+	local base=require(r.Config).Weapon.Relaxed
+	t.test("every action fires once and returns to stance at 10 through 240 Hz",function()
+		for _,a in M.Moves do
+			for _,hz in {10,30,60,144,240} do
+				local s=M.new()
+				expect.truthy(M.start(s,a.name,0))
+				local n=0
+				for j=0,math.ceil(a.total*hz)+2 do
+					local p=M.sample(s,j/hz,base,1)
+					if s.strike then n+=1 end
+					for _,x in p do expect.truthy(math.abs(x)<1000) end
+				end
+				expect.equal(n,1)
+				expect.equal(s.move,nil)
+				expect.equal(s.phase,"Ready")
+			end
+		end
+	end)
+	t.test("feint interrupts anticipation continuously, late cancel rejected",function()
+		local s=M.new()
+		for i=1,300 do
+			local stamp=i*2
+			M.start(s,"Heavy",stamp)
+			local before=M.sample(s,stamp+.1,base,1)
+			expect.truthy(M.start(s,"Feint",stamp+.1))
+			local after=M.sample(s,stamp+.1,base,1)
+			for k=1,10 do expect.near(after[k],before[k]) end
+			M.sample(s,stamp+.6,base,1)
+			M.start(s,"Heavy",stamp+.7)
+			M.sample(s,stamp+1.12,base,1)
+			expect.falsy(M.start(s,"Feint",stamp+1.12))
+			expect.truthy(M.start(s,"Interrupt",stamp+1.12))
+			M.sample(s,stamp+1.6,base,1)
+		end
+	end)
+	t.test("no lost contact crossing an active window during a hitch",function()
+		local s=M.new()
+		M.start(s,"Parry",0)
+		M.sample(s,.22,base,1)
+		expect.equal(s.strike.name,"Parry")
+		M.sample(s,.23,base,1)
+		expect.equal(s.strike,nil)
+	end)
+end
 end,
 }

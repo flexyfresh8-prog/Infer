@@ -34,6 +34,7 @@ return {
 		Chains = {}, Rows = 6, Columns = 5, Length = 3.28, Width = 2.32,
 		Gravity = 1, Stiffness = 12, Damping = .66, MaxLift = 1.59, MaxSide = .68,
 	},
+	World = {TerrainFine=true, FineRadius=122, PropScale=1, Weather=true, Fireflies=true, Scars=true},
 	Settings = {
 		Effects=true, Stiffness=19, Damping=.86, Lean=1, Speed=1, Curve=1, Inertia=1, Wind=5,
 		WindAngle=125, Width=1, Lifetime=.155, Particles=1, Impulse=1, Blend=1, Quality=1,

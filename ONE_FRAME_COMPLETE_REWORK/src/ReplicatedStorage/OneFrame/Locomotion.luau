@@ -24,7 +24,7 @@ function L.init(a)
 	a.vel=Z a.acc=Z a.phase=0 a.groundN=Y a.com=r.root.Position a.distance=100
 	a.legFwd={RF=T.LegFwd,LF=T.LegFwd}
 	a.armFwd={R=0,L=0}
-	a.free=0 a.carry=1 a.bob=0 a.reach=0 a.slack=0
+	a.free=0 a.carry=1 a.bob=0 a.reach=0 a.slack=0 a.flightW=0
 	a.speed=0 a.sprint=0 a.walk=0 a.dash=0 a.land=0 a.air=0 a.brake=0 a.angular=0 a.turn=0
 	a.floor=true a.mode="Idle" a.stepCount=0 a.corrected=0 a.clock=0
 	a.tilt=D.spring(0) a.sink=D.spring(0) a.brace=D.spring(0)
@@ -131,6 +131,12 @@ local function place(a,k,f,root,b,dt,loc,velocity,reset)
 			height=(.13+.24*(sign<0 and 1 or 0))*dash
 			pitch=sign<0 and -.48*dash or .1*dash
 			f.phase="Travel"
+		elseif a.flightW>.5 and a.sim and a.sim.flightPhase>0 then
+			local sr=math.clamp(a.speed/26,0,1)
+			target=rest+root.LookVector*(-.55-.35*sr)*s+Y*(.3+.18*math.sin(a.clock*3+side))*s
+			height=.3+.25*sr
+			pitch=-.5-.3*sr
+			f.phase="Flight"
 		else
 			local rise=clamp((a.vel.Y+25)/54,0,1)
 			local leadFoot=side==-1
@@ -258,6 +264,8 @@ function L.update(a,dt,stamp)
 	a.land=if sim then sim.land else 0
 	local air=D.drive(a.brace,if floor then 0 else 1,33,1,dt)
 	a.air=air
+	local flightW=D.drive(a.flightW,if sim and sim.flightPhase>0 then 1 else 0,9,1,dt)
+	a.flightW=flightW
 	local dash=if sim and sim.stepLeft>0 then 1 elseif sim and sim.cool>.1 and a.dash>.055 then D.ease((speed-1)/27) else 0
 	a.dash+= (dash-a.dash)*D.alpha(dash>0 and 55 or 29,dt)
 	local brake=if a.speed-speed>1 and a.speed>7 and floor then clamp((a.speed-speed)/dt/110,0,1) else 0
@@ -265,7 +273,7 @@ function L.update(a,dt,stamp)
 	a.speed=speed
 	local settings=a.settings
 	local run=D.ease((speed-T.Walk)/math.max(1,T.Sprint-T.Walk))*(1-a.dash)
-	local gait=D.ease(speed/5)*(1-air)*(1-a.dash)
+	local gait=D.ease(speed/5)*(1-air)*(1-a.dash)*(1-flightW)
 	a.walk+=(gait-a.walk)*D.alpha(22*settings.Blend,dt)
 	a.sprint+=(run-a.sprint)*D.alpha(10*settings.Blend,dt)
 	a.stride=1.47+T.WalkStride*math.min(speed,10)+T.SprintStride*run
@@ -313,7 +321,7 @@ function L.update(a,dt,stamp)
 	-- Arms pump freely only with the sword put away and no action playing.
 	local free=if a.state.stow==1 and a.state.move==nil then 1 else 0
 	a.free+=(free-a.free)*D.alpha(12,dt)
-	local dy=-.94-.05*a.walk-.054*a.sprint+a.bob-compression+.17*air
+	local dy=-.94-.05*a.walk-.054*a.sprint+a.bob-compression+.17*air+.12*flightW
 	local breath=(.018*sin(a.clock*1.65)+.006*sin(a.clock*1.12))*(1-a.walk)*(1-air)
 	local x=.085*(1-a.walk)+mix(T.Sway,T.SwayRun,a.sprint)*anchor+.105*dashSide.X*a.dash
 	local change=action.pelvis+V(x,dy,-.047+.07*a.brake-.13*force)
@@ -334,8 +342,10 @@ function L.update(a,dt,stamp)
 	local front=clamp(-loc.Z,-.5,1)
 	local lean=(-.22*a.sprint)*front-mix(T.Nod,T.NodRun,a.sprint)*impact-.16*air-.27*a.dash+.12*a.brake
 	lean+=clamp(acc.Z*.0014,-.12,.12)-.16*a.land
+	lean+=flightW*(-.12+(if sim then sim.flightPitch else 0)*.6)
 	local pitch=D.drive(a.tilt,lean*settings.Lean,settings.Stiffness*1.55,1,dt)
 	local bank=clamp(-a.turn*.014*a.walk-.105*loc.X*a.walk-mix(T.Bank,T.BankRun,a.sprint)*anchor-.28*dashSide.X*a.dash,-.32,.32)
+	bank=clamp(bank+(if sim then sim.flightBank else 0)*flightW,-.6,.6)
 	local twist=.16*wind
 	local chestR=hipsR*A(pitch-.038*(1-a.walk)+.04*impulse.Z,twist*swagger+T.ChestYaw*mix(1,T.YawRun,a.sprint)*stride*swagger-.14*(1-a.walk),bank)*angles(action.spine)
 	local chest=CF(hip+(hipsR.UpVector*.39+chestR.UpVector*(.48+breath))*s)*chestR
@@ -359,6 +369,7 @@ function L.update(a,dt,stamp)
 	left+=V(-.14*force,.39*force,-.18*force)
 	left=left:Lerp(action.offhand,action.weight)
 	if sim then left+=sim.arms[2] end
+	left+=V(-.25,.3,.5)*flightW*(1-force)
 	local right=root*(action.hand*s)
 	local blade=root.Rotation*action.blade
 	if sim and not preview then

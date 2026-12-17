@@ -154,9 +154,9 @@ function Pilot:_changed(input, processed)
 		end
 		self.previousPointer = input.Position
 		self.yaw = wrapAngle(self.yaw - delta.X * OrbitSensitivity)
-		self.pitch = math.clamp(self.pitch - delta.Y * OrbitSensitivity, math.rad(-66), math.rad(60))
+		self.pitch = math.clamp(self.pitch - delta.Y * OrbitSensitivity, math.rad(if self.fly then -82 else -66), math.rad(if self.fly then 78 else 60))
 	elseif input.UserInputType == Enum.UserInputType.MouseWheel then
-		self.zoom = math.clamp(self.zoom - input.Position.Z * 1.1, 4, 19)
+		self.zoom = math.clamp(self.zoom - input.Position.Z * 1.1, 4, if self.fly then 26 else 19)
 	end
 end
 

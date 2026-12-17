@@ -55,7 +55,14 @@ end
 -- counts = {spark=n, wisp=n, smoke=n, mote=n, shard=n}; color tints the flash only (particles keep palette)
 function Pool:burst(pos,normal,counts,flash,color,owner)
 	local o=table.remove(self.free)
-	if not o then self.denied+=1 return false end
+	if not o then
+		if (flash or 0)>=.8 then
+			local pick,pickAge=nil,-1
+			for i,l in self.live do if (l.flash or 0)<.8 and l.age>pickAge then pick=i pickAge=l.age end end
+			if pick then self:release(pick) o=table.remove(self.free) end
+		end
+		if not o then self.denied+=1 return false end
+	end
 	o.age=0 o.owner=owner o.flash=flash or 0
 	local n=normal or Vector3.yAxis
 	-- Particles emit along the part's Top face: orient it to the surface normal.

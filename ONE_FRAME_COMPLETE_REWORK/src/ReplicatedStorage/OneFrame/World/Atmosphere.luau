@@ -4,6 +4,7 @@ local RS=game:GetService("RunService")
 local Lighting=game:GetService("Lighting")
 local Tags=game:GetService("CollectionService")
 local Pal=require(script.Parent.Parent.VFX.Palette)
+local Layout=require(script.Parent.Layout)
 local A={}
 local V,CF=Vector3.new,CFrame.new
 local NS,NK=Pal.NS,Pal.NK
@@ -43,6 +44,17 @@ function A.start(level) -- level: 0 low, 1 medium, 2 high
 		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(60,60),Acceleration=V(0,.35,0),Drag=.8,
 		Color=Pal.ramp(Pal.VioletBright,Pal.Violet),LightEmission=.8,LightInfluence=0,Size=NS({NK(0,.0),NK(.5,.35),NK(1,0)}),
 		Transparency=NS({NK(0,1),NK(.3,.35),NK(1,1)}),LockedToPart=false})
+	local qscale=({.5,1,1.4})[level+1]
+	local atmo=fx("Atmosphere","OF_Atmo",{Density=.0006,Haze=1.1,Color=Color3.fromRGB(190,180,205),Decay=Color3.fromRGB(120,110,140)})
+	local rain=emitter(anchor,"Rain",{Texture=Pal.Texture.Sparkle,Rate=0,Lifetime=NumberRange.new(.4,.7),Speed=NumberRange.new(70,90),
+		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(8,8),Acceleration=V(6,-120,2),Drag=.2,
+		Color=ColorSequence.new(Color3.fromRGB(180,195,225)),LightEmission=.1,LightInfluence=.8,Size=NS({NK(0,.1),NK(1,.08)}),
+		Transparency=NS({NK(0,.55),NK(1,.8)}),LockedToPart=false,Enabled=false})
+	local fireflies=emitter(anchor,"Fireflies",{Texture=Pal.Texture.Sparkle,Rate=0,Lifetime=NumberRange.new(3,5),Speed=NumberRange.new(.2,.8),
+		EmissionDirection=Enum.NormalId.Bottom,SpreadAngle=Vector2.new(180,180),Acceleration=V(0,.15,0),Drag=1.2,
+		Color=Pal.ramp(Color3.fromRGB(200,255,150),Color3.fromRGB(120,200,90)),LightEmission=.9,LightInfluence=0,
+		Size=NS({NK(0,0),NK(.5,.18),NK(1,0)}),Transparency=NS({NK(0,1),NK(.3,.2),NK(1,1)}),LockedToPart=false,Enabled=false})
+	local weatherFrame=0
 	local function reg(p) if p:IsA("BasePart") then
 		-- pivot at the visual base: vertical extent differs for rotated cylinders (long axis X) vs balls
 		local vertical=if p.Shape==Enum.PartType.Cylinder then p.Size.X else p.Size.Y
@@ -85,6 +97,25 @@ function A.start(level) -- level: 0 low, 1 medium, 2 high
 				p.CFrame=CF(s.base)*rot*CF(-s.base)*s.origin
 			end
 		end
+		weatherFrame+=1
+		if weatherFrame%15==0 then
+			local weather=math.clamp((math.sin(t/47)+math.sin(t/19.3)*.5)*.5+.3,0,1)
+			local raining=weather>.72
+			rain.Enabled=raining and level>=1
+			rain.Rate=if raining then 70*qscale else 0
+			local reg=Layout.region(cp.X,cp.Z)
+			local clock=Lighting.ClockTime
+			local night=clock<6 or clock>19
+			local ff=(reg=="Forest" or reg=="SakuraValley") and night
+			fireflies.Enabled=ff and level>=1
+			fireflies.Rate=if ff then 5*qscale else 0
+			local density=.0006
+			local haze=1.1
+			if reg=="RockyPass" then density=.0011 haze=2.2 elseif reg=="RiverFalls" then haze=1.8 elseif reg=="SakuraValley" then haze=1.4 end
+			if raining then density+=.0006 haze+=1.2 end
+			atmo.Density+=(density-atmo.Density)*.25
+			atmo.Haze+=(haze-atmo.Haze)*.25
+		end
 	end)
 	conn={c1,c2,c3,c4,c5}
 end
@@ -95,6 +126,6 @@ function A.stop()
 	for p,s in sway do if p.Parent then p.CFrame=s.origin end end
 	table.clear(sway) table.clear(float)
 	if folder then folder:Destroy() folder=nil end
-	for _,n in {"OF_Grade","OF_Bloom","OF_DoF","OF_Rays"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
+	for _,n in {"OF_Grade","OF_Bloom","OF_DoF","OF_Rays","OF_Atmo"} do local o=Lighting:FindFirstChild(n) if o then o:Destroy() end end
 end
 return A

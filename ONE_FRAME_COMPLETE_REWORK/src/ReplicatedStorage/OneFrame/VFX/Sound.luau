@@ -20,6 +20,10 @@ local Bank={
 	Land={id="rbxasset://sounds/action_jump_land.mp3",vol=.4,pitch=.8,jit=.05},
 	Dash={id="rbxasset://sounds/swordslash.wav",vol=.3,pitch=.6,jit=.05},
 	Break={id="rbxasset://sounds/bass.wav",vol=.7,pitch=1.4,jit=.1},
+	Takeoff={id="rbxasset://sounds/action_jump.mp3",vol=.4,pitch=.7,jit=.04},
+	FlightLand={id="rbxasset://sounds/action_jump_land.mp3",vol=.55,pitch=.65,jit=.04},
+	Hover={id="rbxasset://sounds/electronicpingshort.wav",vol=.15,pitch=.5,jit=.02},
+	Boost={id="rbxasset://sounds/swordlunge.wav",vol=.35,pitch=1.3,jit=.05},
 }
 Sound.Bank=Bank
 local pool,folder,rand={},nil,nil

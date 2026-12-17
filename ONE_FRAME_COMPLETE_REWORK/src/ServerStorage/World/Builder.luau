@@ -53,7 +53,7 @@ end
 local function part(parent,name,size,cf,color,mat,o)
 	local p=Instance.new("Part")
 	p.Name=name p.Size=size p.CFrame=cf p.Color=color p.Material=mat or M.Slate
-	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=true p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
+	p.Anchored=true p.CanCollide=not (o and o.decor) p.CanQuery=false p.TopSurface=Enum.SurfaceType.Smooth p.BottomSurface=Enum.SurfaceType.Smooth
 	if o then
 		if o.shape then p.Shape=o.shape end
 		if o.transparency then p.Transparency=o.transparency end
@@ -61,6 +61,7 @@ local function part(parent,name,size,cf,color,mat,o)
 		if o.collide~=nil then p.CanCollide=o.collide end
 		if o.tag then Tags:AddTag(p,o.tag) end
 	end
+	p.CanQuery=p.CanCollide
 	p.Parent=parent
 	return p
 end
@@ -112,30 +113,46 @@ function B.terrain(progress)
 	local T=workspace.Terrain
 	T:Clear()
 	T.WaterColor=RGB(38,52,74) T.WaterTransparency=.55 T.WaterReflectance=.6 T.WaterWaveSize=.12 T.WaterWaveSpeed=6
-	local step,half=L.Step,L.Half
+	local half=L.Half
 	local bottom=-24
 	local c={n=0}
-	for x=-half+step*.5,half,step do
-		for z=-half+step*.5,half,step do
-			local h=L.height(x,z)
-			local rd=L.riverDist(x,z)
-			local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
-			for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
-			local mat=columnMaterial(x,z,h,top)
-			local height=h-bottom
-			local cap=math.min(4,height)
-			local sub=mat
-			if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
-			if height>cap+.5 then
-				T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub)
-			end
-			T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
-			if rd<0 and h<L.BaseY-1 then -- river water
-				T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
-			end
-			yield(1,260,c)
+	local fine=L.StepFine or 2
+	local fr=L.FineRadius or 0
+	local ok,cfg=pcall(function() return require(game:GetService("ReplicatedStorage").OneFrame.Config).World end)
+	cfg=ok and cfg or {}
+	if cfg.TerrainFine==false then fr=0 end
+	local function column(x,z,step)
+		local h=L.height(x,z)
+		local rd=L.riverDist(x,z)
+		local top={road=L.roadDist(x,z)<0 and rd>2 and h<30,river=rd<2,near=rd<9,slope=L.slope(x,z)}
+		for _,zn in L.Zones do if math.abs(x-zn.x)<=zn.rx and math.abs(z-zn.z)<=zn.rz then top.zone=zn.name end end
+		local mat=columnMaterial(x,z,h,top)
+		local height=h-bottom
+		local cap=math.min(4,height)
+		local sub=mat
+		if mat==M.Grass then sub=M.Ground elseif mat==M.Snow then sub=M.Rock elseif mat==M.Slate then sub=M.Rock elseif mat==M.Ground then sub=M.Rock end
+		if height>cap+.5 then T:FillBlock(CF(x,bottom+(height-cap)*.5,z),V(step,height-cap,step),sub) end
+		T:FillBlock(CF(x,h-cap*.5,z),V(step,cap,step),mat)
+		if rd<0 and h<L.BaseY-1 then
+			T:FillBlock(CF(x,(-.2+h)*.5,z),V(step,math.max(1,-.2-h),step),M.Water)
+		end
+		if L.lakeDist(x,z)<0 and h<L.BaseY-1 then
+			T:FillBlock(CF(x,(L.BaseY-.5+h)*.5,z),V(step,math.max(1,L.BaseY-.5-h),step),M.Water)
+		end
+		yield(1,260,c)
+	end
+	local coarse=L.Step
+	for x=-half+coarse*.5,half,coarse do
+		for z=-half+coarse*.5,half,coarse do
+			if fr<=0 or math.abs(x)>fr or math.abs(z)>fr then column(x,z,coarse) end
 		end
 		if progress then progress(x) end
+	end
+	if fr>0 then
+		for x=-fr+fine*.5,fr,fine do
+			for z=-fr+fine*.5,fr,fine do column(x,z,fine) end
+			if progress then progress(x) end
+		end
 	end
 end
 
@@ -308,7 +325,7 @@ local function sakura(f,o)
 	return m
 end
 local function bridge(f)
-	local b=L.Bridge
+	for _,b in L.Bridges do
 	local m=Instance.new("Model") m.Name="ArchBridge" m.Parent=f
 	local n=10
 	local seg=b.length/n
@@ -327,17 +344,26 @@ local function bridge(f)
 		end
 		if i==3 or i==8 then for _,sd in {-1,1} do part(m,"Pier",V(1.8,9,1.8),CF(b.x+sd*(b.width*.5-.6),y-4.5,z),C.stoneDark,M.Slate) end end
 	end
+	end
 end
 local function waterfall(f)
+	local wf=L.World and L.World.waterfall
 	local x,z=-236,176
 	local top=math.min(L.height(x,z),70)
 	local m=Instance.new("Model") m.Name="Waterfall" m.Parent=f
-	local sheet=part(m,"Sheet",V(10,top+2,1.4),CF(x+1.5,(top+2)*.5-2,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.55})
-	local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(top+2)*.5,0)
-	local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=14 e.Lifetime=NumberRange.new(2,3.5)
-	e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(60,60) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,4),NumberSequenceKeypoint.new(1,12)})
-	e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.7),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
-	local pool=cyl(m,"PlungePool",.6,16,CF(x+1.5,ground(x+1.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
+	local tiers=3
+	local drop=(top+2)/tiers
+	for i=1,tiers do
+		local ty=top+2-drop*i
+		local w=10-i*1.5
+		local sheet=part(m,"Sheet"..i,V(w,drop+1.5,1.4),CF(x+1.5+i*.6,ty+drop*.5,z)*A(0,math.pi*.5,0),RGB(176,194,224),M.SmoothPlastic,{decor=true,noShadow=true,transparency=.5})
+		local ledge=part(m,"Ledge"..i,V(w+1.5,1.2,3),CF(x+1.5+i*.6,ty,z),C.stoneDark,M.Rock,{decor=true})
+		local at=Instance.new("Attachment") at.Parent=sheet at.Position=V(0,-(drop+1.5)*.5,0)
+		local e=Instance.new("ParticleEmitter") e.Texture="rbxasset://textures/particles/smoke_main.dds" e.Rate=10 e.Lifetime=NumberRange.new(1.6,3)
+		e.Speed=NumberRange.new(2,5) e.SpreadAngle=Vector2.new(55,55) e.Size=NumberSequence.new({NumberSequenceKeypoint.new(0,3),NumberSequenceKeypoint.new(1,9)})
+		e.Transparency=NumberSequence.new({NumberSequenceKeypoint.new(0,.72),NumberSequenceKeypoint.new(1,1)}) e.Color=ColorSequence.new(RGB(180,190,220)) e.LightEmission=.1 e.Parent=at
+	end
+	local pool=cyl(m,"PlungePool",.6,18,CF(x+2.5,ground(x+2.5,z)+.2,z),RGB(70,96,120),M.SmoothPlastic,{decor=true,transparency=.4,noShadow=true})
 	pool.CanQuery=false pool.CanTouch=false
 end
 local function anomaly(f,o)
@@ -503,6 +529,52 @@ function B.sanctuaryZone(f,W)
 end
 
 -- Public: build everything. Idempotent via attribute. Returns stats table.
+local function lake(f,lk)
+	local m=Instance.new("Model") m.Name="Lake" m.Parent=f
+	local y=L.BaseY-.5
+	local rng=L.rng(L.Seed+31)
+	for i=1,16 do
+		local a=i/16*6.2832
+		local rr=lk.r+rng.range(-1.5,2.5)
+		local x,z=lk.x+math.cos(a)*rr,lk.z+math.sin(a)*rr
+		local gy=ground(x,z)
+		if rng.next()<.5 then
+			part(m,"ShoreRock",V(rng.range(1.4,3),rng.range(1,2),rng.range(1.4,3)),CF(x,gy+.4,z)*A(.1,rng.range(0,6.28),.1),C.stone,M.Rock,{decor=true})
+		else
+			for _=1,3 do
+				part(m,"Reed",V(.12,rng.range(2.4,4),.12),CF(x+rng.range(-.6,.6),gy+1.4,z+rng.range(-.6,.6))*A(rng.range(-.1,.1),0,rng.range(-.1,.1)),C.verm,M.Grass,{decor=true,tag="OF_Sway"})
+			end
+		end
+	end
+	local dx,dz=lk.x+lk.r-3,lk.z
+	local dy=ground(dx,dz)
+	part(m,"Dock",V(3,.4,7),CF(dx,math.max(dy,y+.6),dz-2),C.woodLight,M.WoodPlanks)
+	for _,sd in {-1,1} do part(m,"DockPost",V(.5,3,.5),CF(dx+sd*1.2,y-1,dz-4.5),C.wood,M.Wood) end
+end
+local function tower(f,t)
+	local m=Instance.new("Model") m.Name="Watchtower" m.Parent=f
+	local y=ground(t.x,t.z)
+	local cf=CF(t.x,y,t.z)*A(0,t.yaw or 0,0)
+	local h=14
+	for _,sx in {-1,1} do for _,sz in {-1,1} do
+		part(m,"Post",V(.9,h,.9),cf*CF(sx*2.6,h*.5,sz*2.6),C.wood,M.Wood)
+	end end
+	for _,sy in {4,9} do
+		part(m,"BraceX",V(6.2,.5,.5),cf*CF(0,sy,2.6),C.wood,M.Wood,{decor=true})
+		part(m,"BraceX",V(6.2,.5,.5),cf*CF(0,sy,-2.6),C.wood,M.Wood,{decor=true})
+		part(m,"BraceZ",V(.5,.5,6.2),cf*CF(2.6,sy,0),C.wood,M.Wood,{decor=true})
+		part(m,"BraceZ",V(.5,.5,6.2),cf*CF(-2.6,sy,0),C.wood,M.Wood,{decor=true})
+	end
+	part(m,"Platform",V(7,.6,7),cf*CF(0,h,0),C.woodLight,M.WoodPlanks)
+	for _,sd in {-1,1} do
+		part(m,"Rail",V(7,.4,.4),cf*CF(0,h+1.2,sd*3.3),C.wood,M.Wood,{decor=true})
+		part(m,"Rail",V(.4,.4,7),cf*CF(sd*3.3,h+1.2,0),C.wood,M.Wood,{decor=true})
+	end
+	hipRoof(m,cf*CF(0,h+2.2,0),8.4,3,C.stoneDark)
+	for i=1,6 do part(m,"Rung",V(1.6,.3,.3),cf*CF(0,i*2,-2.9),C.woodLight,M.Wood,{decor=true}) end
+	part(m,"Banner",V(.2,4,1.6),cf*CF(3.4,h-1,0),C.verm,M.Fabric,{decor=true,tag="OF_Sway"})
+	addLight(m,12,.8,RGB(255,196,120))
+end
 function B.build(log)
 	log=log or function() end
 	if workspace:GetAttribute("OF_WorldBuilt") then return {skipped=true} end
@@ -519,6 +591,7 @@ function B.build(log)
 	local fStruct=folder("Structures") local fVeg=folder("Vegetation") local fLight=folder("Lanterns")
 	for _,o in W.torii do torii(fStruct,o) yield(1,4,c) end
 	shrine(fStruct,W.shrine,W.sanctuary) pagoda(fStruct,W.pagoda) arena(fStruct) bridge(fStruct) waterfall(fStruct)
+	for _,t in W.towers or {} do tower(fStruct,t) end
 	for _,h in W.houses do house(fStruct,h) end
 	for _,p in W.pillars do pillar(fStruct,p) end
 	task.wait()
@@ -532,6 +605,7 @@ function B.build(log)
 	end
 	for _,o in W.paddies or {} do ricePaddy(fStruct,o) end
 	if W.pond then pond(fVeg,W.pond) end
+	for _,lk in L.Lakes do lake(fVeg,lk) end
 	for _,o in W.stairs or {} do stoneStairs(fStruct,o) end
 	if W.well then well(fStruct,W.well) end
 	for _,o in W.maples or {} do local mm=mapleTree(fVeg,o) if vegN%2==0 and mm then petals(mm:FindFirstChild("Canopy"),C.maple,3) end vegN+=1 yield(1,10,c) end
