@@ -43,6 +43,7 @@ L.Roads={ -- polylines of the stone road (width in studs)
 L.River={width=15,depth=4,pts={{-256,178},{-170,163},{-90,156},{-20,152},{50,152},{140,168},{256,160}}}
 L.Bridge={x=22,z=152,length=32,width=8} -- crosses river along z
 L.Params={Forest=150,GroundCover=180,Logs=14}
+L.PropParams={Village=1,Forest=1,Shrine=1,Road=1,River=1,Story=1,MaxProps=650}
 
 local function distSeg(px,pz,ax,az,bx,bz)
 	local dx,dz=bx-ax,bz-az
@@ -146,6 +147,149 @@ function L.region(x,z)
 	return "Forest"
 end
 
+-- ===== intelligent prop population plan (pure data; headless-testable) =====
+function L.planProps(W)
+	local rng=L.rng(L.Seed+99)
+	local plan={}
+	local cell=6
+	local grid={}
+	local function spaced(x,z,minD)
+		local gx,gz=math.floor(x/cell),math.floor(z/cell)
+		for ix=gx-1,gx+1 do for iz=gz-1,gz+1 do
+			local b=grid[ix..","..iz]
+			if b then for _,q in b do if (q[1]-x)^2+(q[2]-z)^2<minD*minD then return false end end end
+		end end
+		return true
+	end
+	local function occupy(x,z) local k=math.floor(x/cell)..","..math.floor(z/cell) grid[k]=grid[k] or {} table.insert(grid[k],{x,z}) end
+	local function houseBlocked(x,z)
+		for _,h in W.houses do
+			local dx,dz=x-h.x,z-h.z
+			local c,s=math.cos(-h.yaw),math.sin(-h.yaw)
+			local lx,lz=dx*c-dz*s,dx*s+dz*c
+			if math.abs(lx)<h.w*.5+1.5 and math.abs(lz)<h.d*.5+1.5 then return true end
+			if math.abs(lx)<2.5 and lz<-h.d*.5 and lz>-h.d*.5-5 then return true end
+		end
+		return false
+	end
+	local function try(kind,x,z,o)
+		o=o or {}
+		if #plan>=L.PropParams.MaxProps then return false end
+		if math.abs(x)>L.Half-3 or math.abs(z)>L.Half-3 then return false end
+		if L.inLab(x,z,1) then return false end
+		local rd=L.riverDist(x,z)
+		if o.bank then if rd<-0.5 or rd>7 then return false end
+		elseif rd<(o.waterPad or 2) then return false end
+		local road=L.roadDist(x,z)
+		if o.roadside then if road<2.5 or road>9 then return false end
+		elseif road<(o.roadPad or 3) then return false end
+		if L.slope(x,z)>(o.maxSlope or .6) then return false end
+		if o.village and houseBlocked(x,z) then return false end
+		if not spaced(x,z,o.minD or 3) then return false end
+		occupy(x,z)
+		plan[#plan+1]={kind=kind,x=x,z=z,yaw=o.yaw or rng.range(0,6.283),scale=o.scale or rng.range(.85,1.15),variant=rng.int(1,3),region=o.region or L.region(x,z)}
+		return true
+	end
+	for _,h in W.houses do
+		local c,s=math.cos(h.yaw),math.sin(h.yaw)
+		local function l2w(lx,lz) return h.x+lx*c-lz*s,h.z+lx*s+lz*c end
+		for _,side in {-1,1} do
+			local x,z=l2w(side*(h.w*.5+1.8),-h.d*.5-1)
+			try(rng.next()<.5 and "barrel" or "crate",x,z,{village=true,region="Village",minD=2.2,yaw=h.yaw})
+		end
+		local x,z=l2w(h.w*.5+2,h.d*.2)
+		try(({"basket","pot","bucket"})[rng.int(1,3)],x,z,{village=true,region="Village",minD=2})
+		local bx,bz=l2w(-h.w*.5-2.5,0)
+		try("bench",bx,bz,{village=true,region="Village",minD=3,yaw=h.yaw+math.pi/2})
+		local fx,fz=l2w(h.w*.5+2.4,h.d*.35)
+		try("firewood",fx,fz,{village=true,region="Village",minD=2.5,yaw=h.yaw})
+		local hx,hz=l2w(2.7,-h.d*.5-1.2)
+		try("hangLantern",hx,hz,{village=true,region="Village",minD=2,yaw=h.yaw})
+	end
+	local vc=L.Zones[3]
+	try("stall",vc.x+6,vc.z-6,{village=true,region="Village",minD=5})
+	try("cart",vc.x-34,vc.z-30,{village=true,region="Village",minD=5})
+	try("awning",vc.x+11,vc.z-6,{village=true,region="Village",minD=4})
+	try("table",vc.x+34,vc.z+30,{village=true,region="Village",minD=4})
+	try("rope",vc.x-4,vc.z-9,{village=true,region="Village",minD=3})
+	for i=1,8 do local a=i/8*6.283 try("fence",vc.x+math.cos(a)*30,vc.z+math.sin(a)*26,{village=true,region="Village",minD=4,yaw=a+math.pi/2}) end
+	for i=0,3 do
+		local z=40+i*10
+		try("stoneLantern",-7,z,{region="ShrineMountain",minD=4,yaw=0})
+		try("stoneLantern",7,z,{region="ShrineMountain",minD=4,yaw=0})
+	end
+	try("offeringBox",0,90,{region="ShrineMountain",minD=4,yaw=0,roadPad=0})
+	try("sign",-5,86,{region="ShrineMountain",minD=3})
+	try("statue",-9,94,{region="ShrineMountain",minD=4,yaw=0})
+	try("statue",9,94,{region="ShrineMountain",minD=4,yaw=0})
+	try("prayerRack",12,88,{region="ShrineMountain",minD=4})
+	local forestKinds={"fallenTree","branch","stump","mushroom","flower","fern","grass","bush","root","stones","leaves","bambooCluster"}
+	local count=math.floor(160*L.PropParams.Forest)
+	local placed,tries=0,0
+	while placed<count and tries<count*14 do
+		tries+=1
+		local x,z=rng.range(-236,236),rng.range(-236,236)
+		local reg=L.region(x,z)
+		if reg=="Forest" or reg=="Bamboo" or reg=="SakuraValley" then
+			local kind=if reg=="Bamboo" then (rng.next()<.5 and "bambooCluster" or "fern") else forestKinds[rng.int(1,#forestKinds)]
+			local maxSlope=if kind=="stones" then .9 else .55
+			if try(kind,x,z,{region=reg,minD=if kind=="fallenTree" then 8 else 3,maxSlope=maxSlope}) then placed+=1 end
+		end
+	end
+	local roadKinds={"stoneMarker","signpost","roadsideShrine","brokenFence","restArea","stones"}
+	for _,rd in L.Roads do
+		local pts=rd.pts
+		for i=1,#pts-1 do
+			local ax,az,bx,bz=pts[i][1],pts[i][2],pts[i+1][1],pts[i+1][2]
+			local len=math.sqrt((bx-ax)^2+(bz-az)^2)
+			if len<1 then continue end
+			local dx,dz=(bx-ax)/len,(bz-az)/len
+			local t=12
+			while t<len-6 do
+				if rng.next()<.55 then
+					local side=rng.next()<.5 and 1 or -1
+					local off=rd.width*.5+rng.range(2.5,5)
+					local x,z=ax+dx*t+(-dz)*side*off,az+dz*t+(dx)*side*off
+					try(roadKinds[(i+math.floor(t/20))%6+1],x,z,{roadside=true,region="Road",minD=6,yaw=math.atan2(dx,dz)})
+				end
+				t+=rng.range(20,34)
+			end
+		end
+	end
+	try("brokenCart",90,66,{roadside=true,region="Road",minD=6})
+	local rp=math.floor(40*L.PropParams.River)
+	local rplaced,rtries=0,0
+	while rplaced<rp and rtries<rp*20 do
+		rtries+=1
+		local x,z=rng.range(-236,236),rng.range(-236,236)
+		local rd=L.riverDist(x,z)
+		if rd>0 and rd<6 then
+			local kind=rng.next()<.6 and "bankStone" or "reeds"
+			if try(kind,x,z,{bank=true,region="RiverFalls",minD=3,maxSlope=.8}) then rplaced+=1 end
+		end
+	end
+	try("dock",50,160,{bank=true,region="RiverFalls",minD=6,yaw=0,maxSlope=.9})
+	try("campfire",-140,40,{region="Story",minD=5,roadPad=0})
+	try("firewood",176,72,{region="Village",minD=3,roadPad=1})
+	try("hangLantern",130,76,{region="Village",minD=3,roadPad=1})
+	try("stoneMarker",-100,38,{region="Road",minD=5,roadPad=2})
+	try("roadsideShrine",-108,34,{region="Road",minD=6,roadPad=2})
+	try("brokenFence",-116,30,{region="Road",minD=5,roadPad=2})
+	try("restArea",-124,26,{region="Road",minD=6,roadPad=2})
+	local storyKinds={"campfire","supplies","tools","belongings","ruinedDecor","brokenCart","brokenFence"}
+	for _,zn in {L.Zones[4],L.Zones[6]} do
+		local cnt=math.floor(10*L.PropParams.Story)
+		local sp,st=0,0
+		while sp<cnt and st<cnt*20 do
+			st+=1
+			local a,rr=rng.range(0,6.283),rng.range(6,zn.rx-2)
+			local x,z=zn.x+math.cos(a)*rr,zn.z+math.sin(a)*rr
+			if try(storyKinds[rng.int(1,#storyKinds)],x,z,{region="Story",minD=4,roadPad=1}) then sp+=1 end
+		end
+	end
+	W.propPlan=plan
+	return plan
+end
 -- ===== authored placement lists =====
 function L.generate()
 	local rng=L.rng(L.Seed)
@@ -357,6 +501,7 @@ function L.generate()
 		local a=i/3*6.283
 		W.stoneClusters[#W.stoneClusters+1]={x=math.cos(a)*20,z=78+math.sin(a)*16,n=rng.int(3,5)}
 	end
+	L.planProps(W)
 	return W
 end
 
@@ -432,6 +577,17 @@ function L.validate(W)
 	end
 	for i,o in W.stoneClusters or {} do
 		if not inBounds(o.x,o.z) then err("stoneCluster"..i.." oob") end
+	end
+	if W.propPlan then
+		local cats={}
+		local kinds=0
+		for i,o in W.propPlan do
+			if not inBounds(o.x,o.z) then err("prop"..i.." oob") end
+			if L.inLab(o.x,o.z,0) then err("prop"..i.." in lab") end
+			if not cats[o.kind] then cats[o.kind]=true kinds+=1 end
+		end
+		if #W.propPlan<150 then err("too few props: "..#W.propPlan) end
+		if kinds<18 then err("too little prop variety: "..kinds) end
 	end
 	return errs
 end
