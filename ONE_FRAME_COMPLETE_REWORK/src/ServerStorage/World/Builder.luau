@@ -540,11 +540,15 @@ function B.build(log)
 	for _,o in W.logs or {} do fallenLog(fVeg,o) end
 	for _,o in W.stoneClusters or {} do stoneCluster(fStruct,o) end
 	for _,o in W.props do prop(fStruct,o) end
+	-- realistic prop population (raycast-grounded, region-aware) after terrain + structures exist
+	local Props=require(script.Parent:WaitForChild("Props"))
+	local pctx={part=part,cyl=cyl,C=C,M=M,V=V,CF=CF,A=A,RGB=RGB,ground=ground,folder=folder,rng=L.rng(L.Seed+7)}
+	local propCount=Props.populate(W.propPlan or {},pctx)
 	for _,o in W.anomalies do anomaly(fStruct,o) end
 	B.sanctuaryZone(fStruct,W)
 	local fDummy=folder("Targets")
 	for _,d in W.dummies do dummy(fDummy,d) end
-	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,layoutErrors=#errs}
+	local stats={seconds=os.clock()-t0,lights=lit,bamboo=#W.bamboo,sakura=#W.sakura,houses=#W.houses,props=propCount,layoutErrors=#errs}
 	log(("world built: %s"):format(game:GetService("HttpService"):JSONEncode(stats)))
 	return stats
 end
